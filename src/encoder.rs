@@ -27,7 +27,10 @@
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 use crate::Speed;
-use crate::avif::{checked_buffer_size, finalize_color, finalize_with_alpha, validate_dims};
+use crate::avif::{
+    checked_buffer_size, finalize_color, finalize_color_with_cicp, finalize_with_alpha,
+    finalize_with_alpha_with_cicp, validate_dims,
+};
 use crate::color::Cicp;
 use crate::err::EncodeError;
 use crate::obu::temporal_delimiter;
@@ -745,6 +748,7 @@ pub fn encode_lossless_gray<T: Pixel>(
 ) -> Result<Vec<u8>, EncodeError> {
     validate_dims(img.width as u32, img.height as u32)?;
     img.validate_400()?;
+    cfg.validate()?;
     let obu = lossless_gray_obu(img, cfg)?;
     finalize_color(
         obu,
@@ -849,6 +853,7 @@ pub fn encode_lossless<T: Pixel>(
     cfg: &EncodeConfig,
 ) -> Result<Vec<u8>, EncodeError> {
     img.validate_444()?;
+    cfg.validate()?;
     if cfg.chroma != ChromaFormat::Yuv444 {
         return Err(EncodeError::UnsupportedChromaFormat(cfg.chroma));
     }
@@ -860,17 +865,16 @@ pub fn encode_lossless<T: Pixel>(
         cfg.speed,
         cfg.updating_cdf,
     )?;
-    let default_color_cfg = cfg
-        .color_encoding
-        .is_none()
-        .then(|| cfg.clone().with_cicp(effective_color));
-    finalize_color(
+    // The `colr` (base and, with a gain map, the `tmap` base) must match the
+    // sequence header's CICP, which defaults to identity here.
+    finalize_color_with_cicp(
         obu,
         img.width as u32,
         img.height as u32,
         img.bit_depth.bits(),
         ChromaFormat::Yuv444,
-        default_color_cfg.as_ref().unwrap_or(cfg),
+        Some(&effective_color),
+        cfg,
     )
 }
 
@@ -913,16 +917,15 @@ pub fn encode_lossless_with_alpha<T: Pixel + Copy>(
         cfg.screen_content,
         cfg.intrabc,
     )?;
-    let mut effective_cfg = cfg.clone();
-    effective_cfg.color_encoding = Some(effective_color);
-    finalize_with_alpha(
+    finalize_with_alpha_with_cicp(
         obu,
         alpha_obu,
         img.width as u32,
         img.height as u32,
         img.bit_depth.bits(),
         cfg.chroma,
-        &effective_cfg,
+        Some(&effective_color),
+        cfg,
     )
 }
 
