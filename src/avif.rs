@@ -716,6 +716,29 @@ pub(crate) fn finalize_color(
     chroma: ChromaFormat,
     cfg: &EncodeConfig,
 ) -> Result<Vec<u8>, EncodeError> {
+    finalize_color_with_cicp(
+        av1_obu,
+        width,
+        height,
+        bit_depth,
+        chroma,
+        cfg.color_encoding.as_ref(),
+        cfg,
+    )
+}
+
+/// [`finalize_color`] with the base item's `colr` given explicitly, for
+/// encoders whose signalled CICP differs from `cfg.color_encoding` (lossless
+/// RGB defaults to the identity matrix). It must match the sequence header.
+pub(crate) fn finalize_color_with_cicp(
+    av1_obu: Vec<u8>,
+    width: u32,
+    height: u32,
+    bit_depth: u8,
+    chroma: ChromaFormat,
+    base_color: Option<&Cicp>,
+    cfg: &EncodeConfig,
+) -> Result<Vec<u8>, EncodeError> {
     let channels: u8 = if matches!(chroma, ChromaFormat::Monochrome) {
         1
     } else {
@@ -730,7 +753,7 @@ pub(crate) fn finalize_color(
             channels,
             av1c: make_av1c(&av1_obu, bit_depth, width, height, chroma),
         };
-        return finalize_gain_map(&base, None, gain_map, cfg);
+        return finalize_gain_map(&base, None, gain_map, base_color, cfg);
     }
     let av1c = make_av1c(&av1_obu, bit_depth, width, height, chroma);
     isobmff::wrap_av1_image(
@@ -740,7 +763,7 @@ pub(crate) fn finalize_color(
         bit_depth,
         channels,
         &av1c,
-        cfg.color_encoding.as_ref(),
+        base_color,
         cfg.icc.as_deref(),
         &cfg.metadata,
     )
@@ -754,6 +777,31 @@ pub(crate) fn finalize_with_alpha(
     height: u32,
     bit_depth: u8,
     chroma: ChromaFormat,
+    cfg: &EncodeConfig,
+) -> Result<Vec<u8>, EncodeError> {
+    finalize_with_alpha_with_cicp(
+        color_obu,
+        alpha_obu,
+        width,
+        height,
+        bit_depth,
+        chroma,
+        cfg.color_encoding.as_ref(),
+        cfg,
+    )
+}
+
+/// [`finalize_with_alpha`] with the color item's `colr` given explicitly; see
+/// [`finalize_color_with_cicp`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finalize_with_alpha_with_cicp(
+    color_obu: Vec<u8>,
+    alpha_obu: Vec<u8>,
+    width: u32,
+    height: u32,
+    bit_depth: u8,
+    chroma: ChromaFormat,
+    base_color: Option<&Cicp>,
     cfg: &EncodeConfig,
 ) -> Result<Vec<u8>, EncodeError> {
     if let Some(gain_map) = &cfg.gain_map {
@@ -783,7 +831,7 @@ pub(crate) fn finalize_with_alpha(
                 ChromaFormat::Monochrome,
             ),
         };
-        return finalize_gain_map(&base, Some(&alpha), gain_map, cfg);
+        return finalize_gain_map(&base, Some(&alpha), gain_map, base_color, cfg);
     }
     let av1c_color = make_av1c(&color_obu, bit_depth, width, height, chroma);
     let av1c_alpha = make_av1c(
@@ -801,7 +849,7 @@ pub(crate) fn finalize_with_alpha(
         bit_depth,
         &av1c_color,
         &av1c_alpha,
-        cfg.color_encoding.as_ref(),
+        base_color,
         cfg.icc.as_deref(),
         &cfg.metadata,
     )
@@ -812,6 +860,7 @@ fn finalize_gain_map(
     base: &isobmff::CodedItem,
     alpha: Option<&isobmff::CodedItem>,
     gain_map: &GainMap,
+    base_color: Option<&Cicp>,
     cfg: &EncodeConfig,
 ) -> Result<Vec<u8>, EncodeError> {
     let coded = crate::gain_map::encode_gain_map(gain_map, cfg)?;
@@ -841,7 +890,7 @@ fn finalize_gain_map(
         base,
         alpha,
         &items,
-        cfg.color_encoding.as_ref(),
+        base_color,
         cfg.icc.as_deref(),
         &cfg.metadata,
     )
