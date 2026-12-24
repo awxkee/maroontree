@@ -28,18 +28,12 @@
  */
 use crate::aq_common::f_fmlaf;
 use crate::coder::*;
-use crate::coeffs::get_lo_ctx_2d;
+use crate::coeffs::coef_positions;
 use crate::cost::*;
-use crate::tables::{COEFF_BASE_RANGE, LO_CTX_OFF, NUM_BASE_LEVELS, level_byte};
-use crate::trellis_dist::{
-    trellis_dist_current_zero_scan, trellis_dist_one, trellis_round_down_scan,
-};
+use crate::tables::level_byte;
+use crate::trellis_dist::trellis_round_down_scan;
 
 const TRELLIS_AOM_CALIB: f32 = 0.045025873597302174 * 0.5525;
-
-fn trellis_tilt_mag_cap() -> f32 {
-    crate::tuning::get().trellis_tilt_mag_cap
-}
 
 #[inline]
 fn trellis_lambda_aom(dc_q: f32, _ac_q: f32) -> f32 {
@@ -51,195 +45,190 @@ fn scaled_trellis_lambda(dc_q: f32, ac_q: f32, lambda0: f32) -> f32 {
     trellis_lambda_aom(dc_q, ac_q) * (lambda0 / TRELLIS_LAMBDA0)
 }
 
+/// Frequency tilt depends on the scan index and transform area, independent
+/// of shape and plane. The level search divides by the denominator, while
+/// the suffix pass needs the separately rounded reciprocal.
+#[derive(Default)]
+struct TiltRow {
+    band_bits: u32,
+    factors: Vec<(f32, f32)>,
+}
+
+impl TiltRow {
+    #[inline]
+    fn get(&mut self, n: usize, band: f32) -> &[(f32, f32)] {
+        if self.band_bits != band.to_bits() || self.factors.len() != n {
+            let n_inv = 1.0 / n as f32;
+            self.band_bits = band.to_bits();
+            self.factors.clear();
+            self.factors.extend((0..n).map(|i| {
+                let denom = 1.0 + band * (i as f32 * n_inv);
+                (denom, 1.0 / denom)
+            }));
+        }
+        &self.factors
+    }
+}
+
+/// Return a scan prefix containing every surviving coefficient. Rate
+/// estimation can skip the cleared tail. Keep DC even on skip so callers
+/// can still adjust it before pricing without invalidating the prefix.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-pub(crate) fn trellis_optimize_ctx(
+pub(crate) fn trellis_optimize_ctx<'s>(
     cf: &mut [i32],
     tf: &[f32],
     dc_q: f32,
     ac_q: f32,
-    scan: &[u32],
+    scan: &'s [u32],
     lambda0: f32,
     w: usize,
     h: usize,
     cdfs: &Cdfs,
+    tables: &crate::rate::CoefCostTables,
     cls: usize,
     plane: usize,
     eob_bin_cdf: &[u16],
     dcs_ctx: usize,
     qm_level: u8,
     _qindex: i32,
-) {
+) -> &'s [u32] {
     if lambda0 <= 0.0 {
-        return;
+        return scan;
     }
-    let n = scan.len();
-    // Read straight from the static QM table: this used to heap-allocate a
-    // `w*w` Vec of weights on EVERY call and resolve the table offset once per
-    // coefficient. `qm_row` resolves the offset once; the per-access work is a
-    // byte load and a multiply, so no precomputed buffer is warranted.
-    let qm_table = crate::quant::qm_row(qm_level, plane != 0, w, h);
-    // Full wq^2 distortion weighting from level 5 up (partial wq below).
-    // The gate used to sit at level 6 — the same boundary where the level
-    // law rounds 5 -> 6 — so both flipped at one qindex step and mid-band
-    // ladders went non-monotonic on HF-dense content (a higher quality
-    // label produced a bigger file AND lower SS2).
-    let qm_full = qm_level >= 5;
-    let qm_at = |rc: usize| -> f32 {
-        let wq = qm_table.map_or(32.0, |t| t[rc] as f32) / 32.0;
-        if qm_full { wq * wq } else { wq }
+    let Some(eu) = scan.iter().rposition(|&rc| cf[rc as usize] != 0) else {
+        return &scan[..scan.len().min(1)];
     };
+    let weights = crate::quant::trellis_qm_weights(qm_level, plane != 0, w, h);
     let lambda = scaled_trellis_lambda(dc_q, ac_q, lambda0);
-    // Shape-generic coefficient geometry, identical to the rate twin in
-    // `rate.rs`: positions decompose against the HEIGHT (`rc >> log2h`,
-    // `rc & (h - 1)`) with `stride == h`, and the base-token position offsets
-    // come from the aspect-specific table. For a square block this is exactly
-    // the old `w`-only form.
-    let log2h = h.trailing_zeros() as usize;
-    // `h + 2` keeps the (y + 1, y + 2) stencil reads of the last two rows
-    // inside zero padding instead of wrapping onto the next column's
-    // coefficients (see `Tuning::trellis_pad_stride`).
-    let stride = if crate::tuning::get().trellis_pad_stride {
-        h + 2
-    } else {
-        h
-    };
-    let lo_off = if w < h {
-        &crate::tables::LO_CTX_OFF_WLH
-    } else if w > h {
-        &crate::tables::LO_CTX_OFF_WGH
-    } else {
-        &LO_CTX_OFF
-    };
+    let positions = coef_positions(w, h);
     // Hoist the per-(class, plane) CDF tables once for clarity (and to avoid
     // re-walking the nested arrays on every coefficient).
-    let base_tok = &cdfs.base_tok[cls][plane];
-    let br_tok = &cdfs.br_tok[cls.min(3)][plane];
-    let eob_hi = &cdfs.eob_hi[cls][plane];
-    let eob_base = &cdfs.eob_base[cls][plane];
+    let base_tok = &tables.bt[cls][plane];
+    let br_cum = &tables.br[cls.min(3)][plane];
+    let eob_hi = &tables.eob_hi[cls][plane];
+    let eob_base = &tables.eob_base[cls][plane];
     let dc_sign = &cdfs.dc_sign[plane];
     let cost_table = cost_q_table();
     let dq2_dc = dc_q * dc_q;
     let dq2_ac = ac_q * ac_q;
     let band_t = cdfs.band_tilt;
-    let n_inv = 1.0 / n as f32;
-
-    let distw = |idx: usize, rc: usize, lev: i32| -> f32 {
-        let mut d = trellis_dist_one(tf, rc, lev, dq2_dc, dq2_ac);
-        if qm_table.is_some() {
-            d *= qm_at(rc);
-        }
-        if band_t != 0.0 && tf[rc].abs() < trellis_tilt_mag_cap() {
-            d /= 1.0 + band_t * (idx as f32 * n_inv);
-        }
-        d
-    };
-
-    // All-zero input has nothing to optimize: bail before the eager 21-row
-    // base-range table below (it was built and then thrown away on every
-    // zero block).
-    let eob: i32 = scan
-        .iter()
-        .rposition(|&rc| cf[rc as usize] != 0)
-        .map_or(-1, |i| i as i32);
-    if eob < 0 {
-        return;
+    // Reuse the rate walk's base-range ladder from this decision snapshot.
+    let hi_cost = |m: u32, bc: usize| hi_tok_cost(m, &br_cum[bc]);
+    #[derive(Default)]
+    struct Scratch {
+        tilts: [TiltRow; 7],
+        levels: Vec<u8>,
+        suf0: Vec<f32>,
+        dist_cur: Vec<f32>,
+        cost_i: Vec<f32>,
+        iscan: Vec<u32>,
+        orig: Vec<u8>,
     }
-    let eu = eob as usize;
-    // Gate lowered 256 -> 64 with the shared `br_cum_row` builder (2026-07-26
-    // cost-precache pass): the eager 21-row build is ~84 cdf_cost calls, paid
-    // back by any block whose candidates take the hi_tok ladder more than a
-    // few dozen times — true from 8x8 up. 4x4 keeps the direct path.
-    let use_br_table = n >= 64;
-    let mut br_cum = [[0f32; 13]; 21];
-    if use_br_table {
-        for (row, br) in br_cum.iter_mut().zip(br_tok.iter()) {
-            *row = br_cum_row_with_table(br, cost_table);
-        }
-    }
-    // Base-range tail cost for magnitude `m` (>= 3) in br context `bc`.
-    let hi_cost = |m: u32, bc: usize| -> f32 {
-        if use_br_table {
-            let total_br = (m as i32 - (NUM_BASE_LEVELS + 1)).min(COEFF_BASE_RANGE);
-            let mut bits = br_cum[bc][total_br as usize];
-            if m >= 15 {
-                bits += golomb_cost(m - 15);
-            }
-            bits
-        } else {
-            hi_tok_cost_with_table(m, &br_tok[bc], cost_table)
-        }
-    };
     thread_local! {
-    static SCRATCH: std::cell::RefCell<(
-        Vec<u8>,
-        Vec<f32>,
-        Vec<f32>,
-        Vec<f32>,
-        Vec<f32>,
-        Vec<usize>,
-        Vec<f32>,
-        Vec<u32>,
-        Vec<u8>,
-    )> = const {
-        std::cell::RefCell::new((
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-        ))
-    };
+        static SCRATCH: std::cell::RefCell<Scratch> = std::cell::RefCell::default();
     }
-    let tun = crate::tuning::get();
-    let reprice_on = tun.trellis_eob_reprice;
-    let zero_term = reprice_on && tun.trellis_eob_zero_term;
-    SCRATCH.with_borrow_mut(|scratch| {
-        let (levels, pre, suf0, dist_cur, dist_zero, dirty, cost_i, iscan, orig) = (
-            &mut scratch.0,
-            &mut scratch.1,
-            &mut scratch.2,
-            &mut scratch.3,
-            &mut scratch.4,
-            &mut scratch.5,
-            &mut scratch.6,
-            &mut scratch.7,
-            &mut scratch.8,
-        );
-        // Context levels are sparse after quantization. Clear only the nonzero
-        // positions left by the preceding call instead of memset'ing the whole
-        // padded TX plane for every candidate.
-        for &idx in dirty.iter() {
-            levels[idx] = 0;
+    // Capture the immutable scalars by value: the hot AC loops can use
+    // lambda and the quantizer steps without chasing stack references.
+    SCRATCH.with_borrow_mut(move |scratch| {
+        let Scratch {
+            tilts,
+            levels,
+            suf0,
+            dist_cur,
+            cost_i,
+            iscan,
+            orig,
+        } = scratch;
+        // Read tuning constants here so the shipped configuration can
+        // fold away padding and the alternate trellis paths within the
+        // TLS closure, even if the compiler does not inline it.
+        let tun = crate::tuning::get();
+        // A zero cap disables tilt for every absolute target.
+        let tilt_cap = if band_t == 0.0 {
+            0.0
+        } else {
+            tun.trellis_tilt_mag_cap
+        };
+
+        let reprice_on = tun.trellis_eob_reprice;
+        let zero_term = reprice_on && tun.trellis_eob_zero_term;
+        // Coefficients are column-major. The position map uses the original
+        // index even when the scratch levels have padding between columns.
+        let log2h = h.trailing_zeros() as usize;
+        // `h + 2` keeps the (y + 1, y + 2) stencil reads of the last two rows
+        // inside zero padding instead of wrapping onto the next column's
+        // coefficients (see `Tuning::trellis_pad_stride`).
+        let stride = if tun.trellis_pad_stride { h + 2 } else { h };
+        // Coded transform areas range from 4x4 through 32x32, including rectangles.
+        let n = scan.len();
+        debug_assert!(n.is_power_of_two() && n >= 16);
+        debug_assert_eq!(scan[0], 0);
+        assert!(eu < n && n <= 32 * 32);
+        // Give all column-major lookups the same bound. Validating rc for
+        // one slice covers the rest, including in the reverse level walk.
+        let cf = &mut cf[..n];
+        let tf = &tf[..n];
+        let weights = &weights[..n];
+        let positions = &positions[..n];
+        let tilts = &tilts[n.trailing_zeros() as usize - 4].get(n, band_t)[..n];
+
+        // Levels at a single position share the same target, weight and tilt.
+        // Keep division here: multiplying by the reciprocal can round differently.
+        let distortion_at = |idx: usize, rc: usize| {
+            let target = tf[rc].abs();
+            // Every scan is a permutation starting with DC. The AC
+            // loops know the index is nonzero before fetching rc.
+            let q2 = if idx == 0 { dq2_dc } else { dq2_ac };
+            let weight = weights[rc];
+            let (denom, _) = tilts[idx];
+            let tilt = if target < tilt_cap { denom } else { 1.0 };
+            move |level: u32| {
+                let error = target - level as f32;
+                q2 * (error * error) * weight / tilt
+            }
+        };
+        let distw = |i, rc, k: i32| distortion_at(i, rc)(k.unsigned_abs());
+
+        // Keep capacity for the padded 32x32 transform but clear only
+        // active columns. An upper bound on idx and stride proves that
+        // all five neighbor reads in the context stencil are in range.
+        const MAX_STRIDE: usize = 32 + 2;
+        const MAX_LEVELS: usize = (32 + 2) * MAX_STRIDE;
+        if levels.len() < MAX_LEVELS {
+            levels.resize(MAX_LEVELS, 0);
         }
-        dirty.clear();
-        let levels_need = (w + 2) * (h + 2);
-        if levels.len() < levels_need {
-            levels.resize(levels_need, 0);
-        }
+        let levels = &mut levels[..MAX_LEVELS];
+        assert!(stride <= MAX_STRIDE);
+        let padding = stride - h;
+        let level_index = move |rc: usize| rc + (rc >> log2h) * padding;
         // Positions past the last nonzero (eu) contribute the same zero-level
         // distortion constant to every EOB candidate and to skip, so all the
         // scans below truncate to m = eu + 1 — byte-identical decisions, but
         // a mid-q TX32 goes from 1024-length passes to a few tens. (`n` still
         // feeds ctx_e and the band-tilt normalizer, which are spec/n-based.)
         let m = eu + 1;
-        pre.resize(m + 1, 0.0);
-        suf0.resize(m + 1, 0.0);
-        dist_cur.resize(m, 0.0);
-        dist_zero.resize(m, 0.0);
+        // The distortion pass overwrites the active prefix on every call.
+        if dist_cur.len() < m {
+            dist_cur.resize(m, 0.0);
+            suf0.resize(m + 1, 0.0);
+        }
         let set_level = |levels: &mut [u8], rc: usize, m: u32| {
-            levels[(rc >> log2h) * stride + (rc & (h - 1))] = level_byte(m);
+            levels[level_index(rc)] = level_byte(m);
         };
-        for &rc32 in &scan[..eu + 1] {
-            let rc = rc32 as usize;
-            let magnitude = cf[rc].unsigned_abs();
-            if magnitude != 0 {
-                let pos = (rc >> log2h) * stride + (rc & (h - 1));
-                levels[pos] = level_byte(magnitude);
-                dirty.push(pos);
+        // With native stride the input and level map have identical layout.
+        // Dense blocks benefit from packing contiguous coefficients in SIMD.
+        // For a short scan keep touching only the possibly nonzero prefix.
+        if stride == h && m >= n / 4 {
+            // The contiguous pack overwrites all coefficient slots.
+            levels[n..(w + 2) * stride].fill(0);
+            for (slot, &c) in levels[..n].iter_mut().zip(&cf[..n]) {
+                *slot = level_byte(c.unsigned_abs());
+            }
+        } else {
+            levels[..(w + 2) * stride].fill(0);
+            for &rc32 in &scan[..m] {
+                let rc = rc32 as usize;
+                set_level(levels, rc, cf[rc].unsigned_abs());
             }
         }
         if zero_term {
@@ -251,14 +240,6 @@ pub(crate) fn trellis_optimize_ctx(
             }
         }
 
-        // Interior base-token context + br context for a position, from `levels`.
-        let interior_ctx = |levels: &[u8], rc: usize| -> (usize, usize) {
-            let (x, y) = (rc >> log2h, rc & (h - 1));
-            let (ctx, hi_mag) = get_lo_ctx_2d(levels, x, y, lo_off, stride);
-            let mag = hi_mag & 63;
-            let bc = (if (y | x) > 1 { 14 } else { 7 }) + if mag > 12 { 6 } else { (mag + 1) >> 1 };
-            (ctx, bc as usize)
-        };
         let dc_brc = |levels: &[u8]| -> usize {
             let mag = (levels[1] as u32 + levels[stride] as u32 + levels[stride + 1] as u32) & 63;
             if mag > 12 {
@@ -270,10 +251,10 @@ pub(crate) fn trellis_optimize_ctx(
         // Rate of an interior coefficient at level k (base_tok + br + AC sign).
         let interior_rate = |ctx: usize, bc: usize, k: u32| -> f32 {
             if k == 0 {
-                return cdf_cost_with_table(&base_tok[ctx], 0, cost_table);
+                return base_tok[ctx][0];
             }
             let tok = k.min(3);
-            let mut b = cdf_cost_with_table(&base_tok[ctx], tok as usize, cost_table);
+            let mut b = base_tok[ctx][tok as usize];
             if tok == 3 {
                 b += hi_cost(k, bc);
             }
@@ -282,15 +263,11 @@ pub(crate) fn trellis_optimize_ctx(
 
         // EOB position (eob_pt + eob_extra) rate for a terminal at scan index e.
         let eob_pt_cost = |e: usize| -> f32 {
-            let bin = if e < 2 {
-                e
-            } else {
-                32 - (e as u32).leading_zeros() as usize
-            };
+            let bin = (usize::BITS - e.leading_zeros()) as usize;
             let mut c = cdf_cost_with_table(eob_bin_cdf, bin, cost_table);
             if bin > 1 {
                 let nbits = bin - 2;
-                c += cdf_cost_with_table(&eob_hi[bin], (e >> nbits) & 1, cost_table);
+                c += eob_hi[bin][(e >> nbits) & 1];
                 c += nbits as f32; // remaining eob offset bits (bypass)
             }
             c
@@ -331,16 +308,10 @@ pub(crate) fn trellis_optimize_ctx(
             // position-only br context, sign (DC sign is context coded).
             let term_rate = |e: usize, k: u32| -> f32 {
                 let tok = k.min(3);
-                let mut c =
-                    cdf_cost_with_table(&eob_base[ctx_eob(e)], tok as usize - 1, cost_table);
+                let mut c = eob_base[ctx_eob(e)][tok as usize - 1];
                 if tok == 3 {
                     let rc = scan[e] as usize;
-                    let bc = if e == 0 {
-                        0
-                    } else {
-                        let (ex, ey) = (rc >> log2h, rc & (h - 1));
-                        if (ex | ey) > 1 { 14 } else { 7 }
-                    };
+                    let bc = if e == 0 { 0 } else { positions[rc].br as usize };
                     c += hi_cost(k, bc);
                 }
                 c + if e == 0 {
@@ -355,16 +326,16 @@ pub(crate) fn trellis_optimize_ctx(
                 let rc = scan[i] as usize;
                 if i == 0 {
                     if k == 0 {
-                        return cdf_cost_with_table(&base_tok[0], 0, cost_table);
+                        return base_tok[0][0];
                     }
                     let tok = k.min(3);
-                    let mut b = cdf_cost_with_table(&base_tok[0], tok as usize, cost_table);
+                    let mut b = base_tok[0][tok as usize];
                     if tok == 3 {
                         b += hi_cost(k, dc_brc(levels));
                     }
                     b + cdf_cost_with_table(&dc_sign[dcs_ctx], dc_neg, cost_table)
                 } else {
-                    let (ctx, bc) = interior_ctx(levels, rc);
+                    let (ctx, bc) = positions[rc].contexts(levels, level_index(rc), stride);
                     interior_rate(ctx, bc, k)
                 }
             };
@@ -473,7 +444,7 @@ pub(crate) fn trellis_optimize_ctx(
                     for &rc32 in scan[..m].iter() {
                         cf[rc32 as usize] = 0;
                     }
-                    return;
+                    return &scan[..1];
                 }
             }
             // (4) interior, level-1 only.
@@ -508,63 +479,101 @@ pub(crate) fn trellis_optimize_ctx(
                     }
                 }
             }
-            return;
+            return &scan[..m];
         }
 
         // Step A: reverse-scan per-coefficient RD-best level (interior), then DC.
         let dz = tun.trellis_dz;
-        for i in (1..(eob as usize)).rev() {
+        // Each in-bounds neighbor is later in the diagonal scan, so its level
+        // is final when we price this AC. Keep just the scaled rate by rc.
+        // Step B rounds the tilt reciprocal before multiplying distortion.
+        if cost_i.len() < n {
+            cost_i.resize(n, 0.0);
+        }
+        let ac_rates = &mut cost_i[..n];
+        // One bit per coded column (at most 32). Only changes in the first
+        // two rows can affect a context that wrapped across a column edge.
+        let mut changed_top = 0u32;
+        for i in (1..eu).rev() {
             let rc = scan[i] as usize;
             let l = cf[rc].unsigned_abs();
+            let idx = level_index(rc);
+            assert!(idx < 32 * MAX_STRIDE);
+            let pos = positions[rc];
+            let (ctx, hi_mag) = pos.base_context(levels, idx, stride);
+            let [bt0, bt1, bt2, bt3] = base_tok[ctx];
             if l == 0 {
+                ac_rates[rc] = rate_cost(lambda, bt0);
                 continue;
             }
+            let mut set_ac_level = |k: u32| {
+                levels[idx] = level_byte(k);
+                if (rc & (h - 1)) < 2 {
+                    changed_top |= 1 << (rc >> log2h);
+                }
+            };
             if dz > 0.0 && l == 1 && tf[rc].abs() < dz {
                 cf[rc] = 0;
-                set_level(levels, rc, 0);
+                set_ac_level(0);
+                ac_rates[rc] = rate_cost(lambda, bt0);
                 continue;
             }
-            let (ctx, bc) = interior_ctx(levels, rc);
-            // Hoist the four base-token costs (tok 0..=3) out of the k-loop; only the
-            // br/Golomb tail (k >= 3) and distortion vary per candidate. Float-op
-            // order matches `interior_rate` exactly so the choice is unchanged.
-            let bt = &base_tok[ctx];
-            let bt0 = cdf_cost_with_table(bt, 0, cost_table);
-            let bt1 = cdf_cost_with_table(bt, 1, cost_table);
-            let bt2 = cdf_cost_with_table(bt, 2, cost_table);
-            let bt3 = cdf_cost_with_table(bt, 3, cost_table);
+            if l == 1 {
+                // Only zero can compete. Keep the loop's distortion cutoff
+                // and its strict comparison so equal costs retain level one.
+                let dist = distortion_at(i, rc);
+                let r1 = rate_cost(lambda, bt1 + 1.0);
+                let r0 = rate_cost(lambda, bt0);
+                let c1 = dist(1) + r1;
+                let d0 = dist(0);
+                let drop = (d0 < c1) & (d0 + r0 < c1);
+                ac_rates[rc] = if drop { r0 } else { r1 };
+                if drop {
+                    cf[rc] = 0;
+                    set_ac_level(0);
+                }
+                continue;
+            }
+            // The search only lowers l. All levels above two share one
+            // base-range cost row, and smaller levels never need it.
+            let br_row = (l >= 3).then(|| &br_cum[pos.br_context(hi_mag)]);
             let rate_k = |k: u32| -> f32 {
                 match k {
                     0 => bt0,
                     1 => bt1 + 1.0,
                     2 => bt2 + 1.0,
-                    _ => (bt3 + hi_cost(k, bc)) + 1.0,
+                    _ => (bt3 + hi_tok_cost(k, br_row.unwrap())) + 1.0,
                 }
             };
+            let dist = distortion_at(i, rc);
             let mut best_k = l;
-            let mut best_c = distw(i, rc, l as i32) + rate_cost(lambda, rate_k(l));
+            let mut best_r = rate_cost(lambda, rate_k(l));
+            let mut best_c = dist(l) + best_r;
 
             for k in (0..l).rev() {
-                let dk = distw(i, rc, k as i32);
+                let dk = dist(k);
                 // dist grows monotonically as k falls below l (l <= |tf|), and the
                 // rate is non-negative, so once dist alone reaches best_c no smaller
                 // level can win. Exact, just stops the scan early.
                 if dk >= best_c {
                     break;
                 }
-                let c = dk + rate_cost(lambda, rate_k(k));
+                let r = rate_cost(lambda, rate_k(k));
+                let c = dk + r;
                 if c < best_c {
+                    best_r = r;
                     best_c = c;
                     best_k = k;
                 }
             }
+            ac_rates[rc] = best_r;
             if best_k != l {
                 cf[rc] = if cf[rc] < 0 {
                     -(best_k as i32)
                 } else {
                     best_k as i32
                 };
-                set_level(levels, rc, best_k);
+                set_ac_level(best_k);
             }
         }
         {
@@ -573,21 +582,23 @@ pub(crate) fn trellis_optimize_ctx(
             if l != 0 {
                 let bc = dc_brc(levels);
                 let sgn = (cf[rc] < 0) as usize;
+                let sign_bits = cdf_cost_with_table(&dc_sign[dcs_ctx], sgn, cost_table);
                 let dc_rate = |k: u32| -> f32 {
                     if k == 0 {
-                        return cdf_cost_with_table(&base_tok[0], 0, cost_table);
+                        return base_tok[0][0];
                     }
                     let tok = k.min(3);
-                    let mut b = cdf_cost_with_table(&base_tok[0], tok as usize, cost_table);
+                    let mut b = base_tok[0][tok as usize];
                     if tok == 3 {
                         b += hi_cost(k, bc);
                     }
-                    b + cdf_cost_with_table(&dc_sign[dcs_ctx], sgn, cost_table)
+                    b + sign_bits
                 };
+                let dist = distortion_at(0, rc);
                 let mut best_k = l;
-                let mut best_c = distw(0, rc, l as i32) + rate_cost(lambda, dc_rate(l));
+                let mut best_c = dist(l) + rate_cost(lambda, dc_rate(l));
                 for k in (0..l).rev() {
-                    let dk = distw(0, rc, k as i32);
+                    let dk = dist(k);
                     if dk >= best_c {
                         break;
                     }
@@ -612,50 +623,29 @@ pub(crate) fn trellis_optimize_ctx(
         let eob_coeff_cost = |e: usize, m: u32| -> f32 {
             let ctx_e = 1 + (e > n / 8) as usize + (e > n / 4) as usize;
             let tok = m.min(3);
-            let mut c = cdf_cost_with_table(&eob_base[ctx_e], tok as usize - 1, cost_table);
+            let mut c = eob_base[ctx_e][tok as usize - 1];
             if tok == 3 {
                 let rc = scan[e] as usize;
-                let (ex, ey) = (rc >> log2h, rc & (h - 1));
-                let bc = if (ex | ey) > 1 { 14 } else { 7 };
+                let bc = positions[rc].br as usize;
                 c += hi_cost(m, bc);
             }
             c + 1.0 // sign
         };
 
-        // dist precomputed in scan order (shared by both EOB-selection paths).
-        trellis_dist_current_zero_scan(dist_cur, dist_zero, tf, cf, &scan[..m], dq2_dc, dq2_ac);
-        if qm_table.is_some() {
-            for i in 0..m {
-                let rc = scan[i] as usize;
-                let w2 = qm_at(rc);
-                dist_cur[i] *= w2;
-                dist_zero[i] *= w2;
-            }
-        }
-        if band_t != 0.0 {
-            for i in 0..m {
-                let rc = scan[i] as usize;
-                if tf[rc].abs() < trellis_tilt_mag_cap() {
-                    let wgt = 1.0 / (1.0 + band_t * (i as f32 * n_inv));
-                    dist_zero[i] *= wgt;
-                    dist_cur[i] *= wgt;
-                }
-            }
-        }
-
-        suf0[m] = 0.0;
-
-        let mut sacc = 0.0f32;
-
-        // Suffix over 1..m, reversed.
-        for (&dist, out_suf) in dist_zero[1..m]
-            .iter()
-            .rev()
-            .zip(suf0[1..m].iter_mut().rev())
-        {
-            sacc += dist;
-            *out_suf = sacc;
-        }
+        // Step B uses the rounded reciprocal, unlike the level trials.
+        // Both distortion terms share the same target, weight and tilt.
+        let distortions = |rc: usize, reciprocal: f32| {
+            let t = tf[rc].abs();
+            let error = t - cf[rc].unsigned_abs() as f32;
+            let q2 = if rc == 0 { dq2_dc } else { dq2_ac };
+            let weight = weights[rc];
+            let scale = if t < tilt_cap { reciprocal } else { 1.0 };
+            let current = q2 * (error * error) * weight * scale;
+            let zero = q2 * (t * t) * weight * scale;
+            (current, zero)
+        };
+        let dist_cur = &mut dist_cur[..m];
+        let suf0 = &mut suf0[..=m];
         let dc_rc = scan[0] as usize;
         let dc_m = cf[dc_rc].unsigned_abs();
 
@@ -669,6 +659,15 @@ pub(crate) fn trellis_optimize_ctx(
         };
 
         if reprice_on {
+            // Repricing needs random access to each individual distortion.
+            suf0[m] = 0.0;
+            let mut suffix = 0.0f32;
+            for e in (0..m).rev() {
+                let (current, zero) = distortions(scan[e] as usize, tilts[e].1);
+                dist_cur[e] = current;
+                suffix += zero;
+                suf0[e] = suffix;
+            }
             // Every EOB candidate priced in its own contexts. Invariant at
             // candidate e: `levels` holds positions <= e at their Step-A
             // levels and > e at zero; `cost_i[i]` (i < e) is position i's
@@ -685,17 +684,19 @@ pub(crate) fn trellis_optimize_ctx(
             for (i, &rc32) in scan[..m].iter().enumerate() {
                 iscan[rc32 as usize] = i as u32;
             }
-            cost_i.resize(m, 0.0);
+
+            // Dynamic repricing overwrites the rate cache with full costs
+            // in scan order as each candidate changes the level map.
             let price = |levels: &[u8], i: usize| -> f32 {
                 let rc = scan[i] as usize;
                 let k = cf[rc].unsigned_abs();
                 if i == 0 {
                     let b = if k == 0 {
-                        cdf_cost_with_table(&base_tok[0], 0, cost_table)
+                        base_tok[0][0]
                     } else {
                         let bc = dc_brc(levels);
                         let tok = k.min(3);
-                        let mut b = cdf_cost_with_table(&base_tok[0], tok as usize, cost_table);
+                        let mut b = base_tok[0][tok as usize];
                         if tok == 3 {
                             b += hi_cost(k, bc);
                         }
@@ -707,7 +708,7 @@ pub(crate) fn trellis_optimize_ctx(
                     };
                     rate_cost(lambda, b) + dist_cur[0]
                 } else {
-                    let (ctx, bc) = interior_ctx(levels, rc);
+                    let (ctx, bc) = positions[rc].contexts(levels, level_index(rc), stride);
                     rate_cost(lambda, interior_rate(ctx, bc, k)) + dist_cur[i]
                 }
             };
@@ -812,33 +813,14 @@ pub(crate) fn trellis_optimize_ctx(
                 iscan[rc32 as usize] = u32::MAX;
             }
         } else {
-            // pre[e] = interior cost of positions [1, e-1]; an EOB candidate at e then
-            // adds only e's own eob-coeff cost.
-            pre[0] = 0.0;
-            pre[1] = 0.0;
-            let mut acc = 0.0f32; // pre[1]: empty prefix
-
-            // Interior positions 1..=eu written to pre[2..=eu+1]: pre[i+1]=sum_{1..i}.
-            let scan_it = scan[1..=eu].iter();
-            let dist_it = dist_cur[1..=eu].iter();
-            let pre_it = pre[2..=eu + 1].iter_mut();
-            for ((&rc_u32, &dist), out_pre) in scan_it.zip(dist_it).zip(pre_it) {
-                let rc = rc_u32 as usize;
-                let (ctx, bc) = interior_ctx(levels, rc);
-                let r = interior_rate(ctx, bc, cf[rc].unsigned_abs());
-                acc += rate_cost(lambda, r) + dist;
-                *out_pre = acc;
-            }
-
-            let _ = acc; // prefix ends at eu (positions past eu are truncated)
-
             // DC contribution (rate + distortion), constant across EOB choices ≥ 1.
+            (dist_cur[0], suf0[0]) = distortions(dc_rc, tilts[0].1);
             let dc_cost = if dc_m == 0 {
-                rate_cost(lambda, cdf_cost_with_table(&base_tok[0], 0, cost_table))
+                rate_cost(lambda, base_tok[0][0])
             } else {
                 let bc = dc_brc(levels);
                 let tok = dc_m.min(3);
-                let mut b = cdf_cost_with_table(&base_tok[0], tok as usize, cost_table);
+                let mut b = base_tok[0][tok as usize];
                 if tok == 3 {
                     b += hi_cost(dc_m, bc);
                 }
@@ -846,29 +828,91 @@ pub(crate) fn trellis_optimize_ctx(
                 rate_cost(lambda, b)
             } + dist_cur[0];
 
-            for (e, (&pre_e, &suf_next)) in pre[..m].iter().zip(&suf0[1..=m]).enumerate().skip(1) {
-                let rc = scan[e] as usize;
-                let m = cf[rc].unsigned_abs();
-                if m == 0 {
-                    continue; // EOB must land on a nonzero
-                }
-                let base = dc_cost + pre_e + rate_cost(lambda, eob_pt_cost(e)) + suf_next;
-                // Try the EOB coefficient at its level and, like libaom, at level-1.
-                let mut m_best = m;
-                let mut c = base + eob_cand(e, m);
-                if m >= 2 {
-                    let c_low = base + eob_cand(e, m - 1);
-                    if c_low < c {
-                        c = c_low;
-                        m_best = m - 1;
+            // On the unpadded map, +1 and +2 can wrap from column x-1
+            // into x, and +stride+1 can wrap from x-2 into x. Refresh
+            // those bottom rows against the final levels before summing.
+            if stride == h {
+                let mut dirty = (changed_top >> 1) | (changed_top >> 2);
+                while dirty != 0 {
+                    let x = dirty.trailing_zeros() as usize;
+                    dirty &= dirty - 1;
+                    let end = (x + 1) * h;
+                    for rc in [end - 2, end - 1] {
+                        let (ctx, bc) = positions[rc].contexts(levels, rc, h);
+                        ac_rates[rc] =
+                            rate_cost(lambda, interior_rate(ctx, bc, cf[rc].unsigned_abs()));
                     }
                 }
-                if c < best_cost {
+            }
+            // Form the prefix as we calculate distortion, retaining only
+            // the zero-level errors for the reverse EOB walk. This keeps
+            // both sums in their original order without a separate pass.
+            let mut prefix = 0.0f32;
+            for e in 1..eu {
+                let rc = scan[e] as usize;
+                #[cfg(test)]
+                {
+                    let (ctx, bc) = positions[rc].contexts(levels, level_index(rc), stride);
+                    let rate = interior_rate(ctx, bc, cf[rc].unsigned_abs());
+                    assert_eq!(ac_rates[rc].to_bits(), rate_cost(lambda, rate).to_bits());
+                }
+                let (current, zero) = distortions(rc, tilts[e].1);
+                dist_cur[e] = prefix;
+                suf0[e] = zero;
+                prefix += ac_rates[rc] + current;
+            }
+            if eu > 0 {
+                dist_cur[eu] = prefix;
+                suf0[eu] = distortions(scan[eu] as usize, tilts[eu].1).1;
+            }
+
+            // Visit late terminals first. The suffix alone bounds every
+            // earlier terminal because rates and distortions are nonnegative.
+            // Retain the full walk for unconstrained tuning parameters.
+            let bounded = band_t >= 0.0 && lambda >= 0.0;
+            let mut acc = 0.0f32;
+            for e in (1..m).rev() {
+                if bounded && acc > best_cost {
+                    // Finish the exact DC-only and skip costs without
+                    // fetching any more scan positions or AC levels.
+                    for &zero in suf0[1..=e].iter().rev() {
+                        acc += zero;
+                    }
+                    break;
+                }
+                let suffix = acc;
+                acc += suf0[e];
+                let rc = scan[e] as usize;
+                let level = cf[rc].unsigned_abs();
+                if level == 0 {
+                    continue;
+                }
+                let partial = dc_cost + dist_cur[e];
+                if bounded && partial + suffix > best_cost {
+                    continue;
+                }
+                let base = partial + rate_cost(lambda, eob_pt_cost(e)) + suffix;
+                let dist = distortion_at(e, rc);
+                let terminal = |k| rate_cost(lambda, eob_coeff_cost(e, k)) + dist(k);
+                let mut m_best = level;
+                let mut c = base + terminal(level);
+                if level >= 2 {
+                    let c_low = base + terminal(level - 1);
+                    if c_low < c {
+                        c = c_low;
+                        m_best = level - 1;
+                    }
+                }
+                // The original ascending walk keeps the earliest equal-cost
+                // AC position and the higher magnitude at the same position.
+                if c < best_cost || (best_e >= 0 && c == best_cost) {
                     best_cost = c;
                     best_e = e as i32;
                     best_m = m_best;
                 }
             }
+            suf0[1] = acc;
+            suf0[0] += acc;
         }
         // EOB at DC (only DC nonzero) and the all-zero (txb_skip) alternative.
         if dc_m != 0 {
@@ -884,7 +928,7 @@ pub(crate) fn trellis_optimize_ctx(
             let dc_only_rate = |k: u32| -> f32 {
                 let tok = k.min(3);
                 let mut c0 = cdf_cost_with_table(eob_bin_cdf, 0, cost_table)
-                    + cdf_cost_with_table(&eob_base[ctx_e], tok as usize - 1, cost_table);
+                    + eob_base[ctx_e][tok as usize - 1];
                 if tok == 3 {
                     c0 += hi_cost(k, bc0);
                 }
@@ -915,12 +959,12 @@ pub(crate) fn trellis_optimize_ctx(
                 }
             }
         }
-        let skip_cost =
-            suf0[1] + dist_zero[0] + rate_cost(lambda, crate::tuning::get().trellis_zero_bits);
+        let skip_cost = suf0[0] + rate_cost(lambda, crate::tuning::get().trellis_zero_bits);
         if best_e < 0 || skip_cost < best_cost {
             for &rc32 in scan[..m].iter() {
                 cf[rc32 as usize] = 0;
             }
+            &scan[..1]
         } else {
             let e = best_e as usize;
             let rc = scan[e] as usize;
@@ -937,31 +981,30 @@ pub(crate) fn trellis_optimize_ctx(
             for &rc in scan[(e + 1)..m].iter() {
                 cf[rc as usize] = 0;
             }
+            &scan[..=e]
         }
-    });
+    })
 }
 
-pub(crate) fn trellis_optimize(
+/// As in [`trellis_optimize_ctx`], the returned prefix covers every
+/// nonzero coefficient, or the full scan when optimization is disabled.
+pub(crate) fn trellis_optimize<'s>(
     cf: &mut [i32],
     tf: &[f32],
     dc_q: f32,
     ac_q: f32,
-    scan: &[u32],
+    scan: &'s [u32],
     lambda0: f32,
-) {
+) -> &'s [u32] {
     if lambda0 <= 0.0 {
-        return; // trellis disabled
+        return scan; // trellis disabled
     }
-    let n = scan.len();
     let lambda = scaled_trellis_lambda(dc_q, ac_q, lambda0);
     let (dc_q2, ac_q2) = (dc_q * dc_q, ac_q * ac_q);
 
-    let Some(eob_idx) = scan[..n].iter().rposition(|&rc| cf[rc as usize] != 0) else {
-        return; // already all-zero
+    let Some(eob_idx) = scan.iter().rposition(|&rc| cf[rc as usize] != 0) else {
+        return &scan[..scan.len().min(1)]; // already all-zero
     };
-
-    // Step A: per-coefficient round-down (toward zero) by local R-D.
-    trellis_round_down_scan(cf, tf, &scan[..=eob_idx], dc_q2, ac_q2, lambda);
 
     // Everything past the last nonzero is already zero, and a zero coefficient
     // has dist_cur == dist_zero, so the tail past eob_idx adds the SAME
@@ -971,61 +1014,77 @@ pub(crate) fn trellis_optimize(
     let m = eob_idx + 1;
 
     thread_local! {
-        static SCRATCH: std::cell::RefCell<(Vec<f32>, Vec<f32>, Vec<f32>)> =
-            const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
+        static SCRATCH: std::cell::RefCell<(Vec<f32>, Vec<f32>)> =
+            const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
     }
-    SCRATCH.with_borrow_mut(|scratch| {
-        let (suf0, dist_cur, dist_zero) = (&mut scratch.0, &mut scratch.1, &mut scratch.2);
-
-        dist_cur.resize(m, 0.0);
-        dist_zero.resize(m, 0.0);
-        trellis_dist_current_zero_scan(dist_cur, dist_zero, tf, cf, &scan[..m], dc_q2, ac_q2);
-
-        suf0.resize(m + 1, 0.0); // distortion of zeroing coeffs from i..m
-        suf0[m] = 0.0; // cumulative seed (read as suf0[m]; not written by the loop)
-        assert!(suf0.len() > m, "suf0 must be indexed up to m");
-        assert!(dist_zero.len() >= m);
-        assert!(dist_cur.len() >= m);
-        for i in (0..m).rev() {
-            suf0[i] = suf0[i + 1] + dist_zero[i];
+    SCRATCH.with_borrow_mut(|(suf0, dist_cur)| {
+        // The distortion kernel overwrites the active prefix on every call.
+        if dist_cur.len() < m {
+            dist_cur.resize(m, 0.0);
+            suf0.resize(m + 1, 0.0);
         }
+        // Step A also produces the distortion of the chosen and zero levels.
+        // Keep the original scan length even if rounding drops the last level.
+        trellis_round_down_scan(
+            cf,
+            tf,
+            &scan[..m],
+            dc_q2,
+            ac_q2,
+            lambda,
+            (dist_cur, &mut suf0[..m]),
+        );
+        // Accumulate the zero-level suffix in place, in the original order.
+        suf0[m] = 0.0;
+        let mut suffix = 0.0f32;
+        for zero in suf0[..m].iter_mut().rev() {
+            suffix += *zero;
+            *zero = suffix;
+        }
+        // All coded scans fit in 32×32. Build on the target to preserve
+        // f_fmlaf rounding both with and without fused multiply-add.
         let eob_sig = |e: usize| -> f32 {
-            let bin = if e < 2 {
-                e
-            } else {
-                (32 - (e as u32).leading_zeros()) as usize
-            };
-            let extra = if bin > 1 { bin - 2 } else { 0 };
+            let bin = (usize::BITS - e.leading_zeros()) as usize;
+            let extra = bin.saturating_sub(2);
             f_fmlaf(bin as f32, 0.9, extra as f32 + 2.0) // eob_pt + extra bits + eob_base token
         };
 
+        static EOB_COSTS: std::sync::OnceLock<[f32; 1024]> = std::sync::OnceLock::new();
+        let eob_costs = EOB_COSTS.get_or_init(|| std::array::from_fn(eob_sig));
         let mut best_e: i32 = -1;
         let mut best_cost = f32::INFINITY;
         let mut pre = 0.0f32; // interior cost of coefficients strictly before e
-        for (e, (&rc32, &suf0)) in scan[..m].iter().zip(suf0[1..].iter()).enumerate() {
-            let rc = rc32 as usize;
-            if cf[rc] != 0 {
-                let c = pre + dist_cur[e] + rate_cost(lambda, eob_sig(e)) + suf0;
-                if c < best_cost {
-                    best_cost = c;
-                    best_e = e as i32;
-                }
+        for (e, (((&rc, &cur), &suffix), &eob)) in scan[..m]
+            .iter()
+            .zip(dist_cur.iter())
+            .zip(&suf0[1..])
+            .zip(&eob_costs[..m])
+            .enumerate()
+        {
+            let level = cf[rc as usize].unsigned_abs();
+            let base = pre + cur;
+            let cost = base + rate_cost(lambda, eob) + suffix;
+            // Only nonzero coefficients can terminate a block. Evaluate
+            // both comparisons so the hot loop can use conditional selects.
+            if (level != 0) & (cost < best_cost) {
+                best_cost = cost;
+                best_e = e as i32;
             }
-            // Preserve the original left-to-right f32 recurrence exactly while
-            // folding the old prefix-building pass into candidate selection.
-            pre = pre + dist_cur[e] + rate_cost(lambda, coef_rate_bits(cf[rc].unsigned_abs()));
+            pre = base + rate_cost(lambda, coef_rate_bits(level));
         }
         let skip_cost = suf0[0] + rate_cost(lambda, crate::tuning::get().trellis_zero_bits); // zero everything + the txb_skip flag
         if best_e < 0 || skip_cost < best_cost {
             for &rc32 in scan[..m].iter() {
                 cf[rc32 as usize] = 0;
             }
+            &scan[..1]
         } else {
             for &x32 in scan[(best_e as usize + 1)..m].iter() {
                 cf[x32 as usize] = 0;
             }
+            &scan[..=best_e as usize]
         }
-    });
+    })
 }
 
 #[cfg(test)]
@@ -1033,6 +1092,132 @@ mod tests {
     use super::*;
     use crate::coder::Cdfs;
     use crate::tables::SCAN_16X16;
+
+    #[test]
+    fn tilt_factors_match_both_rounding_paths_after_band_changes() {
+        let mut row = TiltRow::default();
+        for n in [16, 32, 64, 128, 256, 512, 1024] {
+            for band in [1.9f32, 1.9, 1.9f32.next_up(), 0.0, 3.3, 1.9] {
+                let factors = row.get(n, band);
+                assert_eq!(factors.len(), n);
+                for (i, &(denom, reciprocal)) in factors.iter().enumerate() {
+                    let expected = 1.0 + band * (i as f32 * (1.0 / n as f32));
+                    assert_eq!(denom.to_bits(), expected.to_bits());
+                    assert_eq!(reciprocal.to_bits(), (1.0 / expected).to_bits());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn trellis_weights_match_inverse_matrices() {
+        use crate::quant::{QM_FLAT_LEVEL, qm_weight, trellis_qm_weights};
+        for level in 0..=QM_FLAT_LEVEL {
+            for chroma in [false, true] {
+                for (w, h) in [(4, 4), (8, 16), (16, 8), (32, 32)] {
+                    let weights = trellis_qm_weights(level, chroma, w, h);
+                    assert_eq!(weights.len(), w * h);
+                    for (rc, &weight) in weights.iter().enumerate() {
+                        let linear = qm_weight(level, chroma, rc, w, h) as f32 / 32.0;
+                        let expected = if level >= 5 { linear * linear } else { linear };
+                        assert_eq!(weight.to_bits(), expected.to_bits());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn trellis_uses_neighbor_prices_starting_at_level_three() {
+        use crate::tables::SCAN_4X4;
+        let cdfs = Cdfs::new(0);
+        let mut tables = crate::rate::CoefCostTables::build(&cdfs);
+        // At rc=1 the terminal at rc=2 is the only nonzero neighbor.
+        // Its magnitude selects row 8 (2) or 9 (4). Make just the first
+        // base-range symbol in row 9 expensive enough to drop 3 to 2.
+        tables.bt[0][0].fill([0.0; 4]);
+        tables.br[0][0].fill([0.0; 13]);
+        tables.br[0][0][9][0] = 32.0;
+        for (level, neighbor, expected) in [(2, 4, 2), (3, 2, 3), (-3, 4, -2), (4, 4, 4)] {
+            let mut cf = [0; 16];
+            cf[1] = level;
+            cf[2] = neighbor;
+            let tf = cf.map(|v| v as f32);
+            let prefix = trellis_optimize_ctx(
+                &mut cf,
+                &tf,
+                200.0,
+                200.0,
+                &SCAN_4X4,
+                TRELLIS_LAMBDA0,
+                4,
+                4,
+                &cdfs,
+                &tables,
+                0,
+                0,
+                &cdfs.eob_bin_16_l,
+                0,
+                15,
+                60,
+            );
+            assert_eq!(prefix, &SCAN_4X4[..4]);
+            assert_eq!(cf[1], expected);
+        }
+    }
+
+    #[test]
+    fn trellis_refreshes_rates_at_wrapped_column_edges() {
+        use crate::tables::SCAN_4X4;
+        let cdfs = Cdfs::new(0);
+        let tables = crate::rate::CoefCostTables::build(&cdfs);
+        // The level at changed falls from 1 to 0 after the edge coefficient
+        // was priced. Using the old neighbor would flip the EOB decision.
+        for (edge, changed, last, target, keep) in [
+            (2, 4, 5, 0.59, false),
+            (2, 4, 5, 0.61, true),
+            (3, 4, 7, 0.627, true),
+            (3, 5, 7, 0.627, true),
+            (3, 8, 7, 0.627, true),
+        ] {
+            let mut cf = [0; 16];
+            let mut tf = [0.0; 16];
+            for rc in [0, edge, changed, last] {
+                cf[rc] = 1;
+                tf[rc] = 1.4;
+            }
+            if edge == 2 {
+                tf[edge] = 1.2;
+            }
+            tf[changed] = 0.51;
+            tf[last] = target;
+            let mut expected = cf;
+            expected[changed] = 0;
+            expected[last] = i32::from(keep);
+            trellis_optimize_ctx(
+                &mut cf,
+                &tf,
+                200.0,
+                200.0,
+                &SCAN_4X4,
+                TRELLIS_LAMBDA0,
+                4,
+                4,
+                &cdfs,
+                &tables,
+                0,
+                0,
+                &cdfs.eob_bin_16_l,
+                0,
+                15,
+                60,
+            );
+            assert_eq!(
+                cf, expected,
+                "edge={edge} changed={changed} target={target}"
+            );
+        }
+    }
 
     #[test]
     fn requested_lambda_scales_trellis_rd_cost() {
@@ -1059,6 +1244,7 @@ mod tests {
     #[test]
     fn trellis_output_is_valid() {
         let cdfs = Cdfs::new(0);
+        let tables = crate::rate::CoefCostTables::build(&cdfs);
         let mut state = 0x2545F4914F6CDD1Du64;
         let mut rng = || {
             state ^= state << 13;
@@ -1069,7 +1255,7 @@ mod tests {
         for _ in 0..1000 {
             let (tf, cf) = random_block(&mut rng);
             let mut opt = cf;
-            trellis_optimize_ctx(
+            let prefix = trellis_optimize_ctx(
                 &mut opt,
                 &tf,
                 200.0,
@@ -1079,6 +1265,7 @@ mod tests {
                 16,
                 16,
                 &cdfs,
+                &tables,
                 2,
                 0,
                 &cdfs.eob_bin_256_l,
@@ -1086,9 +1273,13 @@ mod tests {
                 15,
                 60,
             );
-            if let Some(e) = SCAN_16X16.iter().rposition(|&r| opt[r as usize] != 0) {
-                for &r in &SCAN_16X16[e + 1..] {
-                    assert_eq!(opt[r as usize], 0);
+            let mut flat = cf;
+            let flat_prefix = trellis_optimize(&mut flat, &tf, 200.0, 220.0, &SCAN_16X16, 0.05);
+            for (coeffs, used) in [(&opt, prefix), (&flat, flat_prefix)] {
+                assert_eq!(used.first(), Some(&0));
+                assert_eq!(used, &SCAN_16X16[..used.len()]);
+                for &r in &SCAN_16X16[used.len()..] {
+                    assert_eq!(coeffs[r as usize], 0);
                 }
             }
             for rc in 0..256 {

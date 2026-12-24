@@ -351,6 +351,63 @@ pub(crate) fn cfl_sse_i32_neon(src: &[i32], ac: &[i32], alpha_q3: i32, dc: i32, 
     out
 }
 
+/// Both signs and planes at one positive CfL magnitude. The Q3 luma
+/// difference is at most 8 * 4095. Source, DC, prediction and clipped
+/// error all fit in signed 16 bits, even at 12-bit depth.
+#[target_feature(enable = "neon")]
+pub(crate) fn cfl_pair_sse_neon(
+    u: &[i32],
+    v: &[i32],
+    ac: &[i32],
+    alpha: i32,
+    dc: [i32; 2],
+    maxv: i32,
+) -> [[f32; 2]; 2] {
+    debug_assert!(ac.len().is_multiple_of(8) && u.len() == ac.len() && v.len() == ac.len());
+    debug_assert!((1..=256).contains(&alpha) && maxv <= 4095);
+    let zero = vdupq_n_s16(0);
+    let max = vdupq_n_s16(maxv as i16);
+    let base = dc.map(|d| vdupq_n_s16(d as i16));
+    // SQRDMULH rounds (x * factor) / 2^15. Use absolute AC so
+    // half-way products round away from zero before restoring the sign.
+    let factor = vdupq_n_s16((alpha << 4) as i16);
+    let load = |s: &[i32; 8]| {
+        // SAFETY: the array contains both four-element loads.
+        unsafe {
+            let a = vld1q_s32_x2(s.as_ptr());
+            vmovn_high_s32(vmovn_s32(a.0), a.1)
+        }
+    };
+    let mut sums = [vdupq_n_u64(0); 4];
+    for ((a, su), sv) in ac
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .zip(u.as_chunks::<8>().0)
+        .zip(v.as_chunks::<8>().0)
+    {
+        let x = load(a);
+        let mag = vqrdmulhq_s16(vabsq_s16(x), factor);
+        let scaled = vbslq_s16(vcltq_s16(x, zero), vnegq_s16(mag), mag);
+        for (plane, src) in [su, sv].into_iter().enumerate() {
+            let pixels = load(src);
+            let b = base[plane];
+            for (sign, pred) in [vsubq_s16(b, scaled), vaddq_s16(b, scaled)]
+                .into_iter()
+                .enumerate()
+            {
+                let d = vsubq_s16(pixels, vmaxq_s16(zero, vminq_s16(max, pred)));
+                let lo = vget_low_s16(d);
+                let sq = vmlal_high_s16(vmull_s16(lo, lo), d, d);
+                let acc = &mut sums[2 * plane + sign];
+                *acc = vpadalq_u32(*acc, vreinterpretq_u32_s32(sq));
+            }
+        }
+    }
+    let [un, up, vn, vp] = sums.map(|acc| vaddvq_u64(acc) as f32);
+    [[un, up], [vn, vp]]
+}
+
 /// SAD over a `w x h` region with independent src/pred row strides. Inputs are
 /// integer-valued f32 (exact residual), summed in f32 (exact for intra block
 /// sizes) to match `metrics::sad_f32_scalar`.
@@ -385,9 +442,7 @@ pub(crate) fn sad_f32_neon(
 }
 
 /// 4x4-Hadamard SATD over a `w x h` region (multiples of 4) with independent
-/// strides. Applies the had4 butterfly across the four rows, transposes, applies
-/// it again — the separable 2D Hadamard — then sums |coeff|. Matches
-/// `metrics::satd_f32_scalar` (order of the two passes is irrelevant for Σ|·|).
+/// strides. The final Hadamard stage is folded into the absolute sum.
 #[target_feature(enable = "neon")]
 pub(crate) fn satd_f32_neon(
     src: &[f32],
@@ -397,57 +452,73 @@ pub(crate) fn satd_f32_neon(
     w: usize,
     h: usize,
 ) -> u64 {
-    // had4 butterfly across four int32x4 lanes (pairs (r0,r2) and (r1,r3)); inlined
-    // via a macro so the intrinsics stay in this fn's `neon` target-feature context.
-    macro_rules! bfly {
-        ($r0:expr, $r1:expr, $r2:expr, $r3:expr) => {{
-            let e = vaddq_s32($r0, $r2);
-            let f = vsubq_s32($r0, $r2);
-            let g = vaddq_s32($r1, $r3);
-            let hh = vsubq_s32($r1, $r3);
-            [
-                vaddq_s32(e, g),
-                vaddq_s32(f, hh),
-                vsubq_s32(f, hh),
-                vsubq_s32(e, g),
-            ]
-        }};
-    }
-    let mut total = 0u64;
-    let mut ty = 0;
-    while ty < h {
-        let mut tx = 0;
-        while tx < w {
-            unsafe {
-                macro_rules! ld {
-                    ($row:expr) => {
-                        vcvtq_s32_f32(vsubq_f32(
-                            vld1q_f32(src[(ty + $row) * sstride + tx..].as_ptr()),
-                            vld1q_f32(pred[(ty + $row) * pstride + tx..].as_ptr()),
-                        ))
-                    };
+    // Two rows of the horizontal pass at once. For a row [a,b,c,d],
+    // pair a with b and c with d. The remaining butterflies contribute
+    // |x+y| + |x-y| = 2 * max(|x|, |y|). This saves the 4x4 transpose
+    // and lets us defer the factor of two until the final reduction.
+    let half_sum = |a, b| {
+        let even = vuzp1q_s32(a, b);
+        let odd = vuzp2q_s32(a, b);
+        vpmaxq_s32(
+            vabsq_s32(vaddq_s32(even, odd)),
+            vabsq_s32(vsubq_s32(even, odd)),
+        )
+    };
+    assert!(w.is_multiple_of(4) && h.is_multiple_of(4));
+    let mut total = vdupq_n_u64(0);
+    for ty in (0..h).step_by(4) {
+        let rows = |r: usize| {
+            let s = (ty + r) * sstride;
+            let p = (ty + r) * pstride;
+            (&src[s..][..w], &pred[p..][..w])
+        };
+        let (r0, r1, r2, r3) = (rows(0), rows(1), rows(2), rows(3));
+        for tx in (0..w).step_by(4) {
+            let load = |(s, p): (&[f32], &[f32])| {
+                // SAFETY: each row has w pixels and tx + 4 <= w.
+                unsafe {
+                    vcvtq_s32_f32(vsubq_f32(
+                        vld1q_f32(s.as_ptr().add(tx)),
+                        vld1q_f32(p.as_ptr().add(tx)),
+                    ))
                 }
-                let (r0, r1, r2, r3) = (ld!(0), ld!(1), ld!(2), ld!(3));
-                let o = bfly!(r0, r1, r2, r3);
-                // transpose 4x4
-                let ab0 = vtrn1q_s32(o[0], o[1]);
-                let ab1 = vtrn2q_s32(o[0], o[1]);
-                let cd0 = vtrn1q_s32(o[2], o[3]);
-                let cd1 = vtrn2q_s32(o[2], o[3]);
-                let t0 = vcombine_s32(vget_low_s32(ab0), vget_low_s32(cd0));
-                let t1 = vcombine_s32(vget_low_s32(ab1), vget_low_s32(cd1));
-                let t2 = vcombine_s32(vget_high_s32(ab0), vget_high_s32(cd0));
-                let t3 = vcombine_s32(vget_high_s32(ab1), vget_high_s32(cd1));
-                let u = bfly!(t0, t1, t2, t3);
-                let s = vaddq_s32(
-                    vaddq_s32(vabsq_s32(u[0]), vabsq_s32(u[1])),
-                    vaddq_s32(vabsq_s32(u[2]), vabsq_s32(u[3])),
-                );
-                total += vaddvq_s32(s) as u64;
-            }
-            tx += 4;
+            };
+            let (a, b, c, d) = (load(r0), load(r1), load(r2), load(r3));
+            let e = vaddq_s32(a, c);
+            let f = vsubq_s32(a, c);
+            let g = vaddq_s32(b, d);
+            let k = vsubq_s32(b, d);
+            let ac = half_sum(vaddq_s32(e, g), vsubq_s32(e, g));
+            let bd = half_sum(vaddq_s32(f, k), vsubq_s32(f, k));
+            total = vpadalq_u32(total, vreinterpretq_u32_s32(vaddq_s32(ac, bd)));
         }
-        ty += 4;
     }
-    total
+    2 * vaddvq_u64(total)
+}
+
+#[test]
+fn satd_preserves_truncated_differences_at_high_depth() {
+    use crate::av2::metrics::satd_f32_scalar;
+    for (w, h) in [(4, 4), (8, 16), (16, 8), (32, 32), (64, 64)] {
+        let (ss, ps) = (w + 7, w + 3);
+        let src: Vec<_> = (0..ss * h)
+            .map(|i| ((i * 2399) % 16384) as f32 * 0.25)
+            .collect();
+        let pred: Vec<_> = (0..ps * h)
+            .map(|i| ((i * 2203) % 16384) as f32 * 0.25)
+            .collect();
+        // NEON truncates after subtraction. The scalar SATD then sees
+        // integral residuals, so it can serve as the butterfly reference.
+        let mut residual = vec![0.; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                residual[y * w + x] = (src[y * ss + x] - pred[y * ps + x]).trunc();
+            }
+        }
+        let reference = satd_f32_scalar(&residual, w, &vec![0.; w * h], w, w, h);
+        assert_eq!(
+            unsafe { satd_f32_neon(&src, ss, &pred, ps, w, h) },
+            reference
+        );
+    }
 }

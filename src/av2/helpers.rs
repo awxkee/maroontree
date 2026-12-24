@@ -474,6 +474,22 @@ pub(crate) fn rect_rows<T>(
         .map(move |row| &row[x..x + width])
 }
 
+/// Gather a strided rectangle with one allocation and one bulk copy per row.
+pub(crate) fn copy_rect(
+    plane: &[f32],
+    stride: usize,
+    y: usize,
+    x: usize,
+    width: usize,
+    height: usize,
+) -> Vec<f32> {
+    let mut out = Vec::with_capacity(width * height);
+    for row in rect_rows(plane, stride, y, x, width, height) {
+        out.extend_from_slice(row);
+    }
+    out
+}
+
 #[inline]
 pub(crate) fn rect_rows_mut<T>(
     plane: &mut [T],
@@ -1161,11 +1177,27 @@ fn resolve_coeff_rate_f32() -> CoeffRateF32Fn {
     })
 }
 
+/// Discard only whole groups of zero levels. The remaining SIMD rate
+/// calculation must keep exactly the same lane order and scalar tail.
+/// Ignore the sign bit because the quantizer also produces negative zero.
+#[inline]
+pub(crate) fn active_levels(lev: &[f32]) -> &[f32] {
+    let (groups, tail) = lev.as_chunks::<16>();
+    if !tail.is_empty() {
+        return lev;
+    }
+    let count = groups
+        .iter()
+        .rposition(|g| g.iter().fold(0u32, |bits, v| bits | v.to_bits()) & 0x7fff_ffff != 0)
+        .map_or(0, |k| k + 1);
+    &lev[..count * 16]
+}
+
 #[inline]
 pub(crate) fn coeff_rate_f32(lev: &[f32]) -> f32 {
     debug_assert!(lev.iter().all(|v| v.is_finite()));
     let f = resolve_coeff_rate_f32();
-    unsafe { f(lev) }
+    unsafe { f(active_levels(lev)) }
 }
 
 #[inline]
@@ -1279,6 +1311,7 @@ pub(crate) fn tx16_dc_only(lev: &[f32]) -> bool {
 }
 
 pub(crate) fn levels_to_coeffs(lev: &[f32]) -> Vec<Coeff> {
+    let lev = active_levels(lev);
     let mut out = Vec::with_capacity(lev.iter().filter(|&&l| l != 0.0).count());
     out.extend(
         lev.iter()
@@ -1862,6 +1895,22 @@ impl<T: Copy> PlaneWriter<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zero_groups_preserve_coefficient_rate_bits() {
+        let mut lev = [0.0f32; 1024];
+        let rate = resolve_coeff_rate_f32();
+        for end in [0, 1, 3, 4, 7, 8, 15, 16, 17, 128, 129, 255, 511, 1024] {
+            lev.fill(-0.0);
+            for (i, v) in lev[..end].iter_mut().enumerate() {
+                *v = ((i * 139) % 257 + 1) as f32;
+            }
+            assert_eq!(active_levels(&lev).len(), end.next_multiple_of(16));
+            // SAFETY: the dispatch selects a supported backend.
+            let expected = unsafe { rate(&lev) };
+            assert_eq!(coeff_rate_f32(&lev).to_bits(), expected.to_bits());
+        }
+    }
 
     #[test]
     fn weighted_sse_simd_matches_scalar() {
@@ -2593,6 +2642,77 @@ fn weighted_sse_scalar(h: usize, w: usize, err: impl Fn(usize, usize) -> f32) ->
     total
 }
 
+/// Sum in parallel only when every squared error and partial sum is
+/// exactly representable in f32. Fractional inputs and large errors
+/// fall back to the original left-to-right reduction.
+#[cfg(all(target_arch = "aarch64", feature = "neon", target_feature = "neon"))]
+#[inline]
+#[target_feature(enable = "neon")]
+fn integral_dist_rounded(src: &[f32], rec: &[f32]) -> Option<f32> {
+    use std::arch::aarch64::*;
+    debug_assert_eq!(src.len(), rec.len());
+    debug_assert!(src.len().is_multiple_of(8));
+    let mut sums = [vdupq_n_f32(0.0); 2];
+    let mut valid = vdupq_n_u32(u32::MAX);
+    for (a, b) in src.as_chunks::<8>().0.iter().zip(rec.as_chunks::<8>().0) {
+        // SAFETY: both chunks hold exactly eight consecutive elements.
+        let (a, b) = unsafe { (vld1q_f32_x2(a.as_ptr()), vld1q_f32_x2(b.as_ptr())) };
+        for (sum, (x, y)) in sums.iter_mut().zip([(a.0, b.0), (a.1, b.1)]) {
+            let d = vsubq_f32(x, vrndaq_f32(y));
+            valid = vandq_u32(valid, vceqq_f32(d, vrndq_f32(d)));
+            *sum = vfmaq_f32(*sum, d, d);
+        }
+    }
+    let total = vaddvq_f32(vaddq_f32(sums[0], sums[1]));
+    // Nonnegative terms cannot round back below 2^24 after crossing it.
+    (total < 16777216.0 && vminvq_u32(valid) != 0).then_some(total)
+}
+
+type IntegralDistFn = unsafe fn(&[f32], &[f32]) -> Option<f32>;
+
+#[inline]
+fn resolve_integral_dist() -> Option<IntegralDistFn> {
+    #[cfg(all(target_arch = "aarch64", feature = "neon", target_feature = "neon"))]
+    {
+        Some(integral_dist_rounded)
+    }
+    #[cfg(all(target_arch = "x86_64", feature = "avx"))]
+    if std::is_x86_feature_detected!("avx2") {
+        return Some(crate::av2::avx::integral_dist_rounded_avx2);
+    }
+    #[cfg(not(all(target_arch = "aarch64", feature = "neon", target_feature = "neon")))]
+    None
+}
+
+#[test]
+fn exact_dist_rejects_fractional_and_large_sums() {
+    let Some(kernel) = resolve_integral_dist() else {
+        return;
+    };
+    // SAFETY: the resolver selects a supported backend.
+    let score = |a: &[f32], b: &[f32]| unsafe { kernel(a, b) };
+    assert_eq!(score(&[1.; 16], &[-0.5; 16]), Some(64.0));
+    assert_eq!(score(&[0.25; 16], &[0.; 16]), None);
+    assert_eq!(score(&[1024.; 16], &[0.; 16]), None);
+    let mut pixels = [1024.; 16];
+    pixels[15] -= 1.;
+    assert_eq!(score(&pixels, &[0.; 16]), Some(16_775_169.0));
+    for half in [0.5f32, 1.5, 2.5, 255.5, 4094.5] {
+        let rec = [
+            half.next_down(),
+            half,
+            half.next_up(),
+            0.,
+            -half.next_down(),
+            -half,
+            -half.next_up(),
+            -0.,
+        ];
+        let src = rec.map(|y| y.round() + 1.);
+        assert_eq!(score(&src, &rec), Some(8.0));
+    }
+}
+
 /// Decision distortion of a `w x h` block: `src` vs rounded `rec` (both
 /// row-major with their own strides) — plain or (WSSE) weighted squared error.
 pub(crate) fn dist_rounded(
@@ -2608,6 +2728,16 @@ pub(crate) fn dist_rounded(
             src[r * src_stride + c] - rec[r * rec_stride + c].round()
         })
     } else {
+        if w == src_stride
+            && w == rec_stride
+            && (w * h).is_multiple_of(8)
+            && let Some(kernel) = resolve_integral_dist()
+        {
+            // SAFETY: the resolver selects a supported backend.
+            if let Some(d) = unsafe { kernel(&src[..w * h], &rec[..w * h]) } {
+                return d;
+            }
+        }
         let mut d = 0.0f32;
         for r in 0..h {
             for (&a, &b) in src[r * src_stride..r * src_stride + w]

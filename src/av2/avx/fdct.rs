@@ -39,16 +39,9 @@ use std::arch::x86::*;
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 
-struct FdctScratch {
-    buf: Box<[i32; 4096]>,
-    coeff: Box<[i32; 4096]>,
-}
-
+// Up to 64 columns with 32 retained vertical frequencies per column.
 thread_local! {
-    static FDCT_SCRATCH: RefCell<FdctScratch> = RefCell::new(FdctScratch {
-        buf: Box::new([0; 4096]),
-        coeff: Box::new([0; 4096]),
-    });
+    static FDCT_SCRATCH: RefCell<Box<[i32; 64 * 32]>> = RefCell::new(Box::new([0; 64 * 32]));
 }
 
 #[inline]
@@ -65,9 +58,7 @@ fn round_shift(v: __m256i, shift: i32) -> __m256i {
 
 /// Load one sample from each of `LANES` adjacent transform lines.
 ///
-/// AV2 transform dimensions are multiples of four, so an AVX2 group is either
-/// eight full lanes or a final four-lane group. Masked loads keep the latter in
-/// the same SIMD pipeline without reading beyond the row.
+/// A four-column block needs only the low half of the vector.
 #[inline]
 #[target_feature(enable = "avx2")]
 unsafe fn load8<const LANES: usize>(src: &[i32], line: usize, j: usize, k: usize) -> __m256i {
@@ -76,19 +67,14 @@ unsafe fn load8<const LANES: usize>(src: &[i32], line: usize, j: usize, k: usize
         unsafe { _mm256_loadu_si256(ptr.cast::<__m256i>()) }
     } else {
         debug_assert_eq!(LANES, 4);
-        let mask = _mm256_set_epi32(0, 0, 0, 0, -1, -1, -1, -1);
-        unsafe { _mm256_maskload_epi32(ptr, mask) }
+        unsafe { _mm256_zextsi128_si256(_mm_loadu_si128(ptr.cast())) }
     }
 }
 
 #[inline]
 #[target_feature(enable = "avx2")]
 fn madd_n(acc: __m256i, v: __m256i, c: i32) -> __m256i {
-    if c == 0 {
-        acc
-    } else {
-        _mm256_add_epi32(acc, _mm256_mullo_epi32(v, _mm256_set1_epi32(c)))
-    }
+    _mm256_add_epi32(acc, _mm256_mullo_epi32(v, _mm256_set1_epi32(c)))
 }
 
 #[inline]
@@ -96,6 +82,17 @@ fn madd_n(acc: __m256i, v: __m256i, c: i32) -> __m256i {
 fn dot_i8<const N: usize>(v: &[__m256i; N], kernel: &[i8], row: usize, width: usize) -> __m256i {
     let mut acc = _mm256_setzero_si256();
     let row = &kernel[row * width..row * width + N];
+    // TX64's odd rows have 32 taps. Use independent sums to shorten
+    // the dependency chain. AVX2 wraps the products and sums modulo 2^32.
+    if N == 32 {
+        let mut a = [acc; 4];
+        for (x, w) in v.as_chunks::<4>().0.iter().zip(row.as_chunks::<4>().0) {
+            for i in 0..4 {
+                a[i] = madd_n(a[i], x[i], w[i] as i32);
+            }
+        }
+        return _mm256_add_epi32(_mm256_add_epi32(a[0], a[1]), _mm256_add_epi32(a[2], a[3]));
+    }
     for i in 0..N {
         acc = madd_n(acc, v[i], row[i] as i32);
     }
@@ -167,73 +164,37 @@ fn transpose_4x4_i32(r: [__m128i; 4]) -> [__m128i; 4] {
 /// store into the normal transposed scratch layout expected by the next pass.
 #[inline]
 #[target_feature(enable = "avx2")]
-fn transpose_store<const N: usize, const LANES: usize>(
-    dst: &mut [i32],
-    j: usize,
-    coeff: &[__m256i; N],
-    valid: usize,
-) {
-    debug_assert!(valid <= N && valid.is_multiple_of(4));
-    let dst = dst.as_mut_ptr();
+pub(super) fn transpose_store<const LANES: usize>(dst: &mut [i32], j: usize, coeff: &[__m256i]) {
+    let n = coeff.len();
+    assert!(matches!(n, 4 | 8 | 16 | 32) && matches!(LANES, 4 | 8));
+    // All stores below stay within the LANES rows beginning at j.
+    let dst = dst[j * n..][..LANES * n].as_mut_ptr();
 
-    if LANES == 8 && valid >= 8 {
-        let mut freq = 0usize;
-        while freq + 8 <= valid {
-            let mut tile = [
-                coeff[freq],
-                coeff[freq + 1],
-                coeff[freq + 2],
-                coeff[freq + 3],
-                coeff[freq + 4],
-                coeff[freq + 5],
-                coeff[freq + 6],
-                coeff[freq + 7],
-            ];
+    if LANES == 8 && n >= 8 {
+        for (i, mut tile) in coeff.as_chunks::<8>().0.iter().copied().enumerate() {
             transpose_8x8_i32(&mut tile);
             for lane in 0..8 {
                 unsafe {
-                    _mm256_storeu_si256(
-                        dst.add((j + lane) * N + freq).cast::<__m256i>(),
-                        tile[lane],
-                    );
+                    _mm256_storeu_si256(dst.add(lane * n + 8 * i).cast(), tile[lane]);
                 }
             }
-            freq += 8;
         }
-        debug_assert_eq!(freq, valid);
     } else {
-        debug_assert!(LANES == 4 || (LANES == 8 && N == 4));
-        let mut freq = 0usize;
-        while freq < valid {
-            let lo = transpose_4x4_i32([
-                _mm256_castsi256_si128(coeff[freq]),
-                _mm256_castsi256_si128(coeff[freq + 1]),
-                _mm256_castsi256_si128(coeff[freq + 2]),
-                _mm256_castsi256_si128(coeff[freq + 3]),
-            ]);
+        for (i, block) in coeff.as_chunks::<4>().0.iter().enumerate() {
+            let lo = transpose_4x4_i32(block.map(|v| _mm256_castsi256_si128(v)));
             for lane in 0..4 {
                 unsafe {
-                    _mm_storeu_si128(dst.add((j + lane) * N + freq).cast::<__m128i>(), lo[lane]);
+                    _mm_storeu_si128(dst.add(lane * n + 4 * i).cast(), lo[lane]);
                 }
             }
-
             if LANES == 8 {
-                let hi = transpose_4x4_i32([
-                    _mm256_extracti128_si256::<1>(coeff[freq]),
-                    _mm256_extracti128_si256::<1>(coeff[freq + 1]),
-                    _mm256_extracti128_si256::<1>(coeff[freq + 2]),
-                    _mm256_extracti128_si256::<1>(coeff[freq + 3]),
-                ]);
+                let hi = transpose_4x4_i32(block.map(|v| _mm256_extracti128_si256::<1>(v)));
                 for lane in 0..4 {
                     unsafe {
-                        _mm_storeu_si128(
-                            dst.add((j + 4 + lane) * N + freq).cast::<__m128i>(),
-                            hi[lane],
-                        );
+                        _mm_storeu_si128(dst.add((4 + lane) * n + 4 * i).cast(), hi[lane]);
                     }
                 }
             }
-            freq += 4;
         }
     }
 }
@@ -347,21 +308,18 @@ fn fdct32_1d<const LANES: usize>(src: &[i32], shift: i32, line: usize, j: usize)
     for row in (2..32).step_by(4) {
         out[row] = dot_shift(shift, &d, &DCT32_FWD_KERNEL, row, 32);
     }
-    for row in (1..32).step_by(2) {
-        out[row] = dot_shift(shift, &b, &DCT32_FWD_KERNEL, row, 32);
+    // Constant row offsets let the compiler fold the 16 kernel weights.
+    macro_rules! odd_rows {
+        ($($r:literal),+) => {
+            $(out[$r] = dot_shift(shift, &b, &DCT32_FWD_KERNEL, $r, 32);)+
+        };
     }
+    odd_rows!(1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31);
     out
 }
 
 #[target_feature(enable = "avx2")]
-fn fdct64_1d<const LANES: usize>(
-    src: &[i32],
-    shift: i32,
-    line: usize,
-    zero_line: usize,
-    j: usize,
-) -> [__m256i; 64] {
-    let top = if zero_line != 0 { 32 } else { 64 };
+fn fdct64_1d<const LANES: usize>(src: &[i32], shift: i32, line: usize, j: usize) -> [__m256i; 32] {
     let z = _mm256_setzero_si256();
     let mut a = [z; 32];
     let mut b = [z; 32];
@@ -391,93 +349,85 @@ fn fdct64_1d<const LANES: usize>(
     }
     let i0 = [_mm256_add_epi32(g[0], g[3]), _mm256_add_epi32(g[1], g[2])];
     let u0 = [_mm256_sub_epi32(g[0], g[3]), _mm256_sub_epi32(g[1], g[2])];
-    let mut out = [z; 64];
+    let mut out = [z; 32];
     out[0] = dot_shift(shift, &i0, &DCT64_FWD_KERNEL, 0, 64);
     out[16] = dot_shift(shift, &u0, &DCT64_FWD_KERNEL, 16, 64);
-    if top == 64 {
-        out[32] = dot_shift(shift, &i0, &DCT64_FWD_KERNEL, 32, 64);
-        out[48] = dot_shift(shift, &u0, &DCT64_FWD_KERNEL, 48, 64);
-    }
-    for row in (8..top).step_by(16) {
+    for row in (8..32).step_by(16) {
         out[row] = dot_shift(shift, &h, &DCT64_FWD_KERNEL, row, 64);
     }
-    for row in (4..top).step_by(8) {
+    for row in (4..32).step_by(8) {
         out[row] = dot_shift(shift, &f, &DCT64_FWD_KERNEL, row, 64);
     }
-    for row in (2..top).step_by(4) {
+    for row in (2..32).step_by(4) {
         out[row] = dot_shift(shift, &d, &DCT64_FWD_KERNEL, row, 64);
     }
-    for row in (1..top).step_by(2) {
+    for row in (1..32).step_by(2) {
         out[row] = dot_shift(shift, &b, &DCT64_FWD_KERNEL, row, 64);
     }
     out
 }
 
-#[inline]
 #[target_feature(enable = "avx2")]
-fn fdct_batch<const LANES: usize>(
-    n: usize,
-    src: &[i32],
-    dst: &mut [i32],
-    shift: i32,
-    line: usize,
-    zero: usize,
-    j: usize,
-) {
-    let valid = if n == 64 && zero != 0 { 32 } else { n };
+fn fdct_1d_n(n: usize, src: &[i32], dst: &mut [i32], shift: i32, line: usize) {
+    // Each pass loads complete groups of 4 or 8 adjacent input samples
+    // and stores the transposed, packed min(n, 32) frequency rows.
+    assert!(line == 4 || line.is_multiple_of(8));
+    assert!(src.len() >= n * line && dst.len() >= n.min(32) * line);
+    macro_rules! pass {
+        ($kernel:ident) => {
+            if line == 4 {
+                transpose_store::<4>(dst, 0, &$kernel::<4>(src, shift, line, 0));
+            } else {
+                for j in (0..line).step_by(8) {
+                    transpose_store::<8>(dst, j, &$kernel::<8>(src, shift, line, j));
+                }
+            }
+        };
+    }
     match n {
-        4 => transpose_store::<4, LANES>(dst, j, &fdct4_1d::<LANES>(src, shift, line, j), valid),
-        8 => transpose_store::<8, LANES>(dst, j, &fdct8_1d::<LANES>(src, shift, line, j), valid),
-        16 => transpose_store::<16, LANES>(dst, j, &fdct16_1d::<LANES>(src, shift, line, j), valid),
-        32 => transpose_store::<32, LANES>(dst, j, &fdct32_1d::<LANES>(src, shift, line, j), valid),
-        64 => transpose_store::<64, LANES>(
-            dst,
-            j,
-            &fdct64_1d::<LANES>(src, shift, line, zero, j),
-            valid,
-        ),
+        4 => pass!(fdct4_1d),
+        8 => pass!(fdct8_1d),
+        16 => pass!(fdct16_1d),
+        32 => pass!(fdct32_1d),
+        64 => pass!(fdct64_1d),
         _ => unreachable!("unsupported 1D size {n}"),
     }
 }
 
-#[target_feature(enable = "avx2")]
-fn fdct_1d_n(n: usize, src: &[i32], dst: &mut [i32], shift: i32, line: usize, zero: usize) {
-    debug_assert!(line.is_multiple_of(4));
-    let mut j = 0usize;
-    while j + 8 <= line {
-        fdct_batch::<8>(n, src, dst, shift, line, zero, j);
-        j += 8;
-    }
-    if j < line {
-        debug_assert_eq!(line - j, 4);
-        fdct_batch::<4>(n, src, dst, shift, line, zero, j);
-    }
-}
-
 #[inline]
+#[target_feature(enable = "avx2")]
 fn scale_rect2_in_place(out: &mut [i32]) {
-    for v in out.iter_mut() {
-        *v = (((*v as i64) * 5793 + 2048) >> 12) as i32;
+    let factor = _mm256_set1_epi32(5793);
+    let bias = _mm256_set1_epi64x(2048);
+    let (groups, tail) = out.as_chunks_mut::<8>();
+    // Every coded grid contains a multiple of eight coefficients.
+    assert!(tail.is_empty());
+    for group in groups {
+        unsafe {
+            let v = _mm256_loadu_si256(group.as_ptr().cast());
+            let even = _mm256_add_epi64(_mm256_mul_epi32(v, factor), bias);
+            let odd = _mm256_add_epi64(_mm256_mul_epi32(_mm256_srli_epi64::<32>(v), factor), bias);
+            // Take bits 12..44 of each signed 64-bit product, placing
+            // the odd coefficients directly in the high 32-bit lanes.
+            let scaled = _mm256_blend_epi32::<0xaa>(
+                _mm256_srli_epi64::<12>(even),
+                _mm256_slli_epi64::<20>(odd),
+            );
+            _mm256_storeu_si256(group.as_mut_ptr().cast(), scaled);
+        }
     }
 }
 
 #[target_feature(enable = "avx2")]
 pub(crate) fn fdct_rect_avx2(resid: &[i32], w: usize, h: usize, out: &mut [i32]) -> usize {
     let (s1, s2) = fwd_shifts(w, h);
-    let zh = if h > 32 { 32 } else { 0 };
-    let zw = if w > 32 { 32 } else { 0 };
     let (cw, ch) = (w.min(32), h.min(32));
-
+    // TX64 codes only 32 frequencies. Pack the first pass at stride ch
+    // to skip discarded rows and write the second pass directly to out.
     FDCT_SCRATCH.with(|cell| {
-        let s = &mut *cell.borrow_mut();
-        fdct_1d_n(h, resid, &mut s.buf[..w * h], s1, w, zh);
-        fdct_1d_n(w, &s.buf[..w * h], &mut s.coeff[..w * h], s2, h, zw);
-        for (dst_row, src_row) in out[..cw * ch]
-            .chunks_exact_mut(cw)
-            .zip(s.coeff.chunks_exact(w).take(ch))
-        {
-            dst_row.copy_from_slice(&src_row[..cw]);
-        }
+        let buf = &mut cell.borrow_mut()[..w * ch];
+        fdct_1d_n(h, resid, buf, s1, w);
+        fdct_1d_n(w, buf, &mut out[..cw * ch], s2, ch);
     });
 
     let n = cw * ch;

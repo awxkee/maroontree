@@ -41,9 +41,8 @@
 // Determinism contract (`-t1 == -tN`): the legs encode into a semantic-token
 // sink keyed by a slot-tagged CDF copy (exactly what the wavefront workers
 // do), rate is priced against the immutable decision snapshot `dec_cdfs`,
-// and the winner's tokens are replayed into whatever live encoder this tile
-// has (range coder in the serial path, the worker's token sink in the
-// wavefront). Nothing here reads adaptive CDF probabilities or encoder state.
+// and the winner's tokens are replayed into the range coder or appended to
+// an enclosing capture. Nothing here reads adaptive CDF probabilities.
 //
 // State contract: everything `decode_sb` mutates for one square node is
 // region-local (the block's own recon rectangle, its own above/left context
@@ -77,12 +76,13 @@ impl SnapRegion {
 }
 
 #[inline]
-fn region_1d<T: Clone>(v: &[T], a: usize, n: usize) -> Vec<T> {
-    let e = (a + n).min(v.len());
-    if a >= e {
-        Vec::new()
+fn region_1d<T: Clone>(dst: &mut Vec<T>, src: &[T], a: usize, n: usize) {
+    let row = &src[a.min(src.len())..(a + n).min(src.len())];
+    if dst.len() == row.len() {
+        dst.clone_from_slice(row);
     } else {
-        v[a..e].to_vec()
+        dst.clear();
+        dst.extend_from_slice(row);
     }
 }
 
@@ -94,12 +94,12 @@ fn restore_1d<T: Clone>(v: &mut [T], a: usize, saved: &[T]) {
 }
 
 #[inline]
-fn region_2d<T: Clone>(v: &[T], stride: usize, x: usize, y: usize, w: usize, h: usize) -> Vec<T> {
-    let mut out = Vec::with_capacity(w * h);
+fn region_2d<T: Copy>(dst: &mut Vec<T>, src: &[T], stride: usize, x: usize, y: usize, w: usize, h: usize) {
+    dst.clear();
+    dst.reserve(w * h);
     for r in 0..h {
-        out.extend_from_slice(&v[(y + r) * stride + x..][..w]);
+        dst.extend_from_slice(&src[(y + r) * stride + x..][..w]);
     }
-    out
 }
 
 #[inline]
@@ -113,75 +113,91 @@ fn restore_2d<T: Clone>(v: &mut [T], stride: usize, x: usize, y: usize, w: usize
 }
 
 impl CodingCtx {
-    /// Region snapshot of the state one square node's coding mutates: a
-    /// `CodingCtx` whose arrays hold only the node's own segments. Built as a
-    /// full struct literal, so a field added to `CodingCtx` does not compile
-    /// until it is classified here and in [`CodingCtx::restore_region`].
-    fn snapshot_region(&self, r: &SnapRegion) -> CodingCtx {
-        let (x8, y8, sz8) = (r.x8, r.y8, r.sz8);
-        let (x4, y4, n4) = (x8 * 2, y8 * 2, sz8 * 2);
-        let mut recon: [Vec<u16>; 3] = Default::default();
-        let mut a_coef: [Vec<u8>; 3] = Default::default();
-        let mut l_coef: [Vec<u8>; 3] = Default::default();
-        for p in 0..3 {
-            let (bx, by, bw, bh) = r.plane_rect(p);
-            if !self.recon[p].is_empty() {
-                let pw = if p == 0 { r.w } else { r.cw };
-                let ph = self.recon[p].len() / pw;
-                recon[p] = region_2d(&self.recon[p], pw, bx, by, bw.min(pw - bx), bh.min(ph - by));
-            }
-            a_coef[p] = region_1d(&self.a_coef[p], bx / 4, bw / 4);
-            l_coef[p] = region_1d(&self.l_coef[p], by / 4, bh / 4);
-        }
-        let s4 = r.w / 4;
-        let s8 = r.w.div_ceil(8);
-        let m = &self.maps;
-        CodingCtx {
-            // Scalars: copied whole.
+    /// An empty snapshot has storage for the same fields as a live
+    /// context. Keep the buffers when a trial finishes, including the
+    /// nested palette storage on consecutive trials of the same size.
+    fn empty_snapshot(&self) -> Box<Self> {
+        Box::new(Self {
             quant: self.quant,
             cquant: self.cquant,
             cdef_point_marked: self.cdef_point_marked,
             aq: self.aq.clone(),
             lr_ref_h: self.lr_ref_h,
             lr_ref_v: self.lr_ref_v,
-            // Per-plane sample / coefficient-context segments.
-            recon,
-            a_coef,
-            l_coef,
-            // Above rows (per 4x4 column) and left columns (per 4x4 row).
-            a_tx: region_1d(&self.a_tx, x4, n4),
-            l_tx: region_1d(&self.l_tx, y4, n4),
-            a_skip: region_1d(&self.a_skip, x4, n4),
-            l_skip: region_1d(&self.l_skip, y4, n4),
-            a_mode: region_1d(&self.a_mode, x4, n4),
-            l_mode: region_1d(&self.l_mode, y4, n4),
-            a_uv_mode: region_1d(&self.a_uv_mode, x4, n4),
-            l_uv_mode: region_1d(&self.l_uv_mode, y4, n4),
-            a_palette: region_1d(&self.a_palette, x4, n4),
-            a_palette_uv: region_1d(&self.a_palette_uv, x4, n4),
-            l_palette: region_1d(&self.l_palette, y4, n4),
-            l_palette_uv: region_1d(&self.l_palette_uv, y4, n4),
-            // Partition context (per 8x8).
-            a_part: region_1d(&self.a_part, x8, sz8),
-            l_part: region_1d(&self.l_part, y8, sz8),
-            // 4x4-grid and 8x8-grid maps.
-            ibc_mv: if self.ibc_mv.is_empty() {
-                Vec::new()
+            recon: Default::default(),
+            a_coef: Default::default(),
+            l_coef: Default::default(),
+            a_tx: Vec::new(),
+            l_tx: Vec::new(),
+            a_skip: Vec::new(),
+            l_skip: Vec::new(),
+            a_mode: Vec::new(),
+            l_mode: Vec::new(),
+            a_uv_mode: Vec::new(),
+            l_uv_mode: Vec::new(),
+            a_palette: Vec::new(),
+            l_palette: Vec::new(),
+            a_palette_uv: Vec::new(),
+            l_palette_uv: Vec::new(),
+            a_part: Vec::new(),
+            l_part: Vec::new(),
+            ibc_mv: Vec::new(),
+            maps: BlockMaps::default(),
+        })
+    }
+
+    fn snapshot_region(&self, r: &SnapRegion, dst: &mut Self) {
+        let (x8, y8, sz8) = (r.x8, r.y8, r.sz8);
+        let (x4, y4, n4) = (x8 * 2, y8 * 2, sz8 * 2);
+        dst.quant = self.quant;
+        dst.cquant = self.cquant;
+        dst.cdef_point_marked = self.cdef_point_marked;
+        dst.aq = self.aq.clone();
+        dst.lr_ref_h = self.lr_ref_h;
+        dst.lr_ref_v = self.lr_ref_v;
+        for p in 0..3 {
+            let (bx, by, bw, bh) = r.plane_rect(p);
+            if self.recon[p].is_empty() {
+                dst.recon[p].clear();
             } else {
-                region_2d(&self.ibc_mv, s4, x4, y4, n4, n4)
-            },
-            maps: BlockMaps {
-                blk4: region_2d(&m.blk4, s4, x4, y4, n4, n4),
-                blk4h: region_2d(&m.blk4h, s4, x4, y4, n4, n4),
-                blk4v: region_2d(&m.blk4v, s4, x4, y4, n4, n4),
-                blk4t: region_2d(&m.blk4t, s4, x4, y4, n4, n4),
-                pblk4: region_2d(&m.pblk4, s4, x4, y4, n4, n4),
-                pblk4h: region_2d(&m.pblk4h, s4, x4, y4, n4, n4),
-                pblk4v: region_2d(&m.pblk4v, s4, x4, y4, n4, n4),
-                pblk4t: region_2d(&m.pblk4t, s4, x4, y4, n4, n4),
-                skip8: region_2d(&m.skip8, s8, x8, y8, sz8, sz8),
-            },
+                let pw = if p == 0 { r.w } else { r.cw };
+                let ph = self.recon[p].len() / pw;
+                region_2d(&mut dst.recon[p], &self.recon[p], pw, bx, by, bw.min(pw - bx), bh.min(ph - by));
+            }
+            region_1d(&mut dst.a_coef[p], &self.a_coef[p], bx / 4, bw / 4);
+            region_1d(&mut dst.l_coef[p], &self.l_coef[p], by / 4, bh / 4);
         }
+        region_1d(&mut dst.a_tx, &self.a_tx, x4, n4);
+        region_1d(&mut dst.l_tx, &self.l_tx, y4, n4);
+        region_1d(&mut dst.a_skip, &self.a_skip, x4, n4);
+        region_1d(&mut dst.l_skip, &self.l_skip, y4, n4);
+        region_1d(&mut dst.a_mode, &self.a_mode, x4, n4);
+        region_1d(&mut dst.l_mode, &self.l_mode, y4, n4);
+        region_1d(&mut dst.a_uv_mode, &self.a_uv_mode, x4, n4);
+        region_1d(&mut dst.l_uv_mode, &self.l_uv_mode, y4, n4);
+        region_1d(&mut dst.a_palette, &self.a_palette, x4, n4);
+        region_1d(&mut dst.l_palette, &self.l_palette, y4, n4);
+        region_1d(&mut dst.a_palette_uv, &self.a_palette_uv, x4, n4);
+        region_1d(&mut dst.l_palette_uv, &self.l_palette_uv, y4, n4);
+        region_1d(&mut dst.a_part, &self.a_part, x8, sz8);
+        region_1d(&mut dst.l_part, &self.l_part, y8, sz8);
+        let s4 = r.w / 4;
+        let s8 = r.w.div_ceil(8);
+        if self.ibc_mv.is_empty() {
+            dst.ibc_mv.clear();
+        } else {
+            region_2d(&mut dst.ibc_mv, &self.ibc_mv, s4, x4, y4, n4, n4);
+        }
+        let (a, b) = (&mut dst.maps, &self.maps);
+        region_2d(&mut a.blk4, &b.blk4, s4, x4, y4, n4, n4);
+        region_2d(&mut a.blk4h, &b.blk4h, s4, x4, y4, n4, n4);
+        region_2d(&mut a.blk4v, &b.blk4v, s4, x4, y4, n4, n4);
+        region_2d(&mut a.blk4t, &b.blk4t, s4, x4, y4, n4, n4);
+        region_2d(&mut a.pblk4, &b.pblk4, s4, x4, y4, n4, n4);
+        region_2d(&mut a.pblk4h, &b.pblk4h, s4, x4, y4, n4, n4);
+        region_2d(&mut a.pblk4v, &b.pblk4v, s4, x4, y4, n4, n4);
+        region_2d(&mut a.pblk4t, &b.pblk4t, s4, x4, y4, n4, n4);
+        region_2d(&mut a.skip8, &b.skip8, s8, x8, y8, sz8, sz8);
     }
 
     /// Write a [`CodingCtx::snapshot_region`] of the same region back.
@@ -283,6 +299,15 @@ impl<'a> LossyTile<'a> {
         let mut m = t.trial_part;
         if self.cfg.speed == Speed::ExtraSlow {
             m |= t.trial_part_xslow;
+        } else if self.cfg.refine_edges() {
+            // The variance proxy misses the cost of quantizing a thin
+            // contour across an otherwise smooth block. Compare real coding
+            // of NONE vs SPLIT at 16x16, and at 32x32 on Slow.
+            m |= match self.cfg.speed {
+                Speed::Medium => 2,
+                Speed::Slow => 2 | 4,
+                _ => 0,
+            };
         }
         m
     }
@@ -380,10 +405,81 @@ impl<'a> LossyTile<'a> {
         }
     }
 
+    /// At fine quantization an abrupt step is expensive to code across a
+    /// whole 32x32. At 16x16 keep both squares, but omit the axis-aligned
+    /// rectangles on oblique contours in 4:2:0. Full-resolution chroma
+    /// still benefits from separate rectangular predictions.
+    #[inline]
+    fn prune_contour_trial(&self, px: usize, py: usize, dim: usize) -> bool {
+        debug_assert!(dim == 16 || dim == 32);
+        if self.cfg.speed != Speed::ExtraSlow || !self.cfg.refine_edges() || !self.top_band()
+            || !(self.cfg.is_420() || (dim == 32 && self.cfg.is_444()))
+        {
+            return false;
+        }
+        // Count interior samples with contrast in both directions. Straight
+        // edges and isolated corners retain the full rectangle search.
+        let mut oblique = 0;
+        let scale = 1u16 << (self.cfg.bd - 8);
+        let stride = self.cfg.w;
+        let src = &self.cfg.src[0];
+        for y in py + 1..py + dim - 1 {
+            let start = y * stride + px;
+            let row = &src[start..start + dim];
+            let above = &src[start - stride..start - stride + dim];
+            for x in 1..dim - 1 {
+                let dx = row[x].abs_diff(row[x - 1]);
+                let dy = row[x].abs_diff(above[x]);
+                if dim == 32 {
+                    if dx.max(dy) >= 96 * scale {
+                        return true;
+                    }
+                } else if dx.min(dy) > 16 * scale {
+                    oblique += 1;
+                    if oblique == 4 {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// On sparse-edge artwork, a 32x32 transform rarely wins if at least
+    /// half the 8x8 cells have strong contrast. Use the frame classifier's
+    /// standard deviation threshold of 20 in 8-bit units. This is a search
+    /// heuristic, unlike the exact bound used after each split child.
+    fn dense_contours32(&self, px: usize, py: usize) -> bool {
+        let cutoff = (64 * 64 * 20 * 20i64) << (2 * (self.cfg.bd - 8));
+        let mut strong = 0;
+        for i in 0..16 {
+            let x = px + (i % 4) * 8;
+            let y = py + (i / 4) * 8;
+            let (sum, sq) = block_moments_i32(&self.cfg.src[0], self.cfg.w, x, y, 8, 8);
+            if 64 * sq - sum * sum >= cutoff {
+                strong += 1;
+                if strong == 8 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Source gate (`trial_edge_hi` / `trial_edge_lo`): see the knobs.
     fn trial_src_gate(&self, px: usize, py: usize, dim: usize) -> bool {
         let t = crate::tuning::get();
-        self.trial_src_gate_std(px, py, dim, t.trial_edge_hi, t.trial_edge_lo)
+        let mut hi = t.trial_edge_hi;
+        if self.cfg.refine_edges() {
+            let scale = match self.cfg.speed {
+                Speed::Fast => 1.0,
+                Speed::Medium => 1.5,
+                Speed::Slow => 0.75,
+                Speed::ExtraSlow => 0.375,
+            };
+            hi *= scale * (1 << (self.cfg.bd - 8)) as f32;
+        }
+        self.trial_src_gate_std(px, py, dim, hi, t.trial_edge_lo)
     }
 
     /// [`Self::trial_src_gate`] with explicit std thresholds.
@@ -403,9 +499,12 @@ impl<'a> LossyTile<'a> {
                 let var = (sum_sq as f32 / cnt - mean * mean).max(0.0);
                 any_hi |= var >= hi;
                 any_lo |= var <= lo;
+                if any_hi && any_lo {
+                    return true;
+                }
             }
         }
-        any_hi && any_lo
+        false
     }
 
     #[inline]
@@ -429,8 +528,10 @@ impl<'a> LossyTile<'a> {
         }
     }
 
-    fn trial_snapshot(&self, x8: usize, y8: usize, sz8: usize) -> CodingCtx {
-        self.ctx.snapshot_region(&self.snap_region(x8, y8, sz8))
+    fn trial_snapshot(&mut self, x8: usize, y8: usize, sz8: usize) -> Box<CodingCtx> {
+        let mut dst = self.run.snapshots.pop().unwrap_or_else(|| self.ctx.empty_snapshot());
+        self.ctx.snapshot_region(&self.snap_region(x8, y8, sz8), &mut dst);
+        dst
     }
 
     fn trial_restore(&mut self, x8: usize, y8: usize, sz8: usize, s: &CodingCtx) {
@@ -449,37 +550,21 @@ impl<'a> LossyTile<'a> {
         self.memo.split4_rd_cache.borrow_mut().retain(|_, v| v.0 <= epoch);
     }
 
-    /// Per-quadrant (luma, chroma) SSE of the current reconstruction against
-    /// the source over the `dim`-square at (px, py), visible pixels only.
-    fn trial_distortion(&self, px: usize, py: usize, dim: usize) -> [(i64, i64); 4] {
-        let half = dim / 2;
-        let mut out = [(0i64, 0i64); 4];
-        for (qi, slot) in out.iter_mut().enumerate() {
-            let (qx, qy) = (px + (qi & 1) * half, py + (qi >> 1) * half);
-            let y = self.k.rd.sse_u16(
-                self.src_blk(0, qx, qy, half, half),
-                &self.ctx.recon[0],
-                self.cfg.w,
-                qx,
-                qy,
+    /// Luma and chroma distortion of one completed quadrant, visible pixels only.
+    fn trial_quadrant(&self, px: usize, py: usize, half: usize, qi: usize) -> (i64, i64) {
+        let (qx, qy) = (px + (qi & 1) * half, py + (qi >> 1) * half);
+        let y = self.k.rd.sse_u16(
+            self.src_blk(0, qx, qy, half, half), &self.ctx.recon[0], self.cfg.w, qx, qy,
+        );
+        let (sx, sy) = self.plane_shift(1);
+        let (cx, cy, cw, ch) = (qx >> sx, qy >> sy, half >> sx, half >> sy);
+        let mut c = 0;
+        for p in 1..3 {
+            c += self.k.rd.sse_u16(
+                self.src_blk(p, cx, cy, cw, ch), &self.ctx.recon[p], self.cfg.cw, cx, cy,
             );
-            let mut c = 0i64;
-            if !self.cfg.is_mono() {
-                for p in 1..3 {
-                    let (sx, sy) = self.plane_shift(p);
-                    let (cx, cy, cw, ch) = (qx >> sx, qy >> sy, half >> sx, half >> sy);
-                    c += self.k.rd.sse_u16(
-                        self.src_blk(p, cx, cy, cw, ch),
-                        &self.ctx.recon[p],
-                        self.cfg.cw,
-                        cx,
-                        cy,
-                    );
-                }
-            }
-            *slot = (y, c);
         }
-        out
+        (y, c)
     }
 
     /// Per-slot copies of the decision CDF tables (same order as
@@ -506,10 +591,6 @@ impl<'a> LossyTile<'a> {
         })
     }
 
-    /// Combined luma+chroma cost of one leg on the luma-SSE axis of this node:
-    /// `sum_q lam * (Dy_q / lam_y(q) + Dc_q / lam_c(q)) + lam * bits`, where
-    /// the per-quadrant lambdas are the node's own (default) or each 16x16
-    /// quadrant's (`trial_child_prdo`, mirroring the bottom-up proxy sum).
     /// Structural penalty of the current reconstruction over the node
     /// (`trial_struct_k`): per visible 8x8 luma cell, the squared difference
     /// of source and reconstruction standard deviation times the cell area,
@@ -538,42 +619,107 @@ impl<'a> LossyTile<'a> {
         d.iter().map(|&(dy, _)| dy).sum()
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// All legs use the same node rate scale and per-quadrant distortion
+    /// divisors. The default shares the node's divisors across all quadrants.
+    fn trial_lambdas(&self, px: usize, py: usize, dim: usize) -> (f64, [(f64, f64); 4]) {
+        let prdo = self.perceptual_rd_scale(px, py, dim);
+        let lam = (self.mlam() * prdo) as f64;
+        let ly = self.lambda_d();
+        let planes = if crate::tuning::get().trial_child_prdo {
+            let half = dim / 2;
+            std::array::from_fn(|qi| {
+                let (qx, qy) = (px + (qi & 1) * half, py + (qi >> 1) * half);
+                (
+                    (ly * self.perceptual_rd_scale(qx, qy, half)) as f64,
+                    self.emit_mlam_c(qx, qy, half) as f64,
+                )
+            })
+        } else {
+            [((ly * prdo) as f64, self.emit_mlam_c(px, py, dim) as f64); 4]
+        };
+        (lam, planes)
+    }
+
+    /// Combined luma+chroma cost of one leg on the node's partition axis.
     fn trial_cost(
         &self,
         d: &[(i64, i64); 4],
         bits: f32,
-        px: usize,
-        py: usize,
-        dim: usize,
+        lam: f64,
+        planes: &[(f64, f64); 4],
         dy_w: f64,
         extra_dy: f64,
     ) -> f64 {
-        let child = crate::tuning::get().trial_child_prdo;
-        // The axis scale `lam` is the node's `lambda_part`; the per-plane
-        // divisors are the wSSE lambdas (`lambda_d`, `emit_mlam_c`) so the
-        // distortion terms are in bits.
-        let lam = (self.mlam() * self.perceptual_rd_scale(px, py, dim)) as f64;
-        let ly_node = (self.lambda_d() * self.perceptual_rd_scale(px, py, dim)) as f64;
-        let lam_c = self.emit_mlam_c(px, py, dim) as f64;
-        let half = dim / 2;
         let mut j = 0f64;
-        for (qi, &(dy, dc)) in d.iter().enumerate() {
-            let (ly, lc) = if child {
-                let (qx, qy) = (px + (qi & 1) * half, py + (qi >> 1) * half);
-                (
-                    (self.lambda_d() * self.perceptual_rd_scale(qx, qy, half)) as f64,
-                    self.emit_mlam_c(qx, qy, half) as f64,
-                )
-            } else {
-                (ly_node, lam_c)
-            };
+        for (&(dy, dc), &(ly, lc)) in d.iter().zip(planes) {
             j += lam * (dy_w * dy as f64 / ly + if self.cfg.is_mono() { 0.0 } else { dc as f64 / lc });
         }
         // Extra luma-SSE-unit distortion (structural penalty), on the node's
         // own luma axis.
         j += extra_dy;
         j + lam * bits as f64
+    }
+
+    /// Sum per 8x8 quadrant, exactly matching the rounding and crop used
+    /// by trial_quadrant. A whole 16x8 wSSE could round differently.
+    fn trial_rect_error(&self, px: usize, py: usize, vert: bool, leaf: &Rect16Luma) -> i64 {
+        let mut error = 0;
+        for i in 0..2 {
+            let (dx, dy) = rect_half_offset(vert, i);
+            error += self.k.rd.sse_u16(
+                self.src_blk(0, px + dx, py + dy, 8, 8),
+                &leaf.recon, if vert { 8 } else { 16 }, dx, dy,
+            );
+        }
+        error
+    }
+
+    /// Resolve both luma halves before searching either chroma half. Only
+    /// the shared 16-pixel edge can carry luma contexts from first to second.
+    /// Exchange it temporarily, then let normal emission set all contexts.
+    /// Trial rollback discards the partial reconstruction on rejection.
+    fn trial_rect16(&mut self, n: &Node, vert: bool, limit: i64) -> bool {
+        let (px, py) = (n.x8 * 8, n.y8 * 8);
+        let first = self.rect16_luma_half(n, vert, 0);
+        let remaining = limit - self.trial_rect_error(px, py, vert, &first.0);
+        if remaining < 0 {
+            return false;
+        }
+        let luma = &first.0;
+        let split = luma.ltxtp == RECT_SPLIT_TXTP;
+        let mut mode = [luma.y_mode as u8; 4];
+        let mut tx = [if split { 1 } else { 2 }; 4];
+        let mut coef = if split {
+            let a = Self::coef_res_ctx(&luma.split_cf[0]);
+            let b = Self::coef_res_ctx(&luma.split_cf[1]);
+            [a, a, b, b]
+        } else {
+            [Self::coef_res_ctx(&luma.lcf); 4]
+        };
+        let mut palette: [Vec<i32>; 4] = std::array::from_fn(|_| {
+            luma.rpal.as_ref().map_or_else(Vec::new, |p| p.colors.clone())
+        });
+        let mut swap_edge = |ctx: &mut CodingCtx| {
+            let (i, modes, txs, coefs, palettes) = if vert {
+                (py / 4, &mut ctx.l_mode, &mut ctx.l_tx, &mut ctx.l_coef[0], &mut ctx.l_palette)
+            } else {
+                (px / 4, &mut ctx.a_mode, &mut ctx.a_tx, &mut ctx.a_coef[0], &mut ctx.a_palette)
+            };
+            modes[i..i + 4].swap_with_slice(&mut mode);
+            txs[i..i + 4].swap_with_slice(&mut tx);
+            coefs[i..i + 4].swap_with_slice(&mut coef);
+            palettes[i..i + 4].swap_with_slice(&mut palette);
+        };
+        swap_edge(&mut self.ctx);
+        let second = self.rect16_luma_half(n, vert, 1);
+        swap_edge(&mut self.ctx);
+        let (dx, dy) = if vert { (8, 0) } else { (0, 8) };
+        if self.trial_rect_error(px + dx, py + dy, vert, &second.0) > remaining {
+            return false;
+        }
+        self.finish_rect16_half(n, vert, 0, first);
+        self.finish_rect16_half(n, vert, 1, second);
+        true
     }
 
     /// Trial-encode NONE-vs-SPLIT decision for the square node of `sz8` 8px
@@ -597,32 +743,42 @@ impl<'a> LossyTile<'a> {
         #[cfg(debug_assertions)]
         let full0 = self.ctx.clone();
 
-        // Swap in the scratch entropy state: a token sink plus the slot-tagged
-        // CDF copy whose tags key the tokens (a nested trial finds these taken
-        // and builds its own; the outer one wins the slot on the way back).
+        // Wavefront workers and enclosing trials already have slot-tagged
+        // CDFs. Capture never adapts them, so only a live range coder needs
+        // a separate CDF bank. Keep the parent token stream in `enc`.
         let mut enc = self.run.trial_enc.take().unwrap_or_default();
-        let mut cdfs = match self.run.trial_cdfs.take() {
-            Some(c) => c,
-            None => {
+        let live_cdfs = if self.ent.enc.is_semantic_sink() {
+            None
+        } else {
+            let mut cdfs = self.run.trial_cdfs.take().unwrap_or_else(|| {
                 let mut c = Box::new(self.ent.cdfs.clone());
                 let slots = c.semantic_slots();
                 enc.set_semantic_cdfs(&slots);
                 c
-            }
+            });
+            std::mem::swap(&mut self.ent.cdfs, &mut *cdfs);
+            Some(cdfs)
         };
         enc.begin_semantic_sink();
         std::mem::swap(&mut self.ent.enc, &mut enc);
-        std::mem::swap(&mut self.ent.cdfs, &mut *cdfs);
         let stats0 = self.ent.cdfs.skip_stats;
 
-        // Every leg codes the node for real from the same pre-trial state.
-        let legs = self.trial_legs(sz8, skip_none);
-        let mut tokens: Vec<crate::odec::EntropyTokens> = Vec::with_capacity(legs.len());
-        let mut stats: Vec<SkipStats> = Vec::with_capacity(legs.len());
-        let mut dists: Vec<[(i64, i64); 4]> = Vec::with_capacity(legs.len());
-        let mut pens: Vec<f64> = Vec::with_capacity(legs.len());
+        // Score each leg immediately. The square winner supplies the
+        // rectangle error budget. Only a new winner needs a state snapshot.
+        let n = Node { bl, x8, y8, sz8, thr, lhb };
+        let legs = self.trial_legs(&n, skip_none);
+        let tune = crate::tuning::get();
         let struct_k = self.trial_struct_k();
-        let mut snaps: Vec<Option<CodingCtx>> = Vec::with_capacity(legs.len());
+        let unit = if tune.trial_struct_wsse { f64::from(K_PART_LAMBDA) } else { 1.0 };
+        let sse_gate = self.trial_sse_gate();
+        let (lam, planes) = self.trial_lambdas(px, py, dim);
+        // All remaining terms must be nonnegative. Gate 2 also needs
+        // the losing square's final luma error, so it cannot stop early.
+        let bound_split = sse_gate <= 1 && !skip_none && tune.trial_split_bias >= 0.0
+            && lam >= 0.0 && planes.iter().all(|&(ly, lc)| ly > 0.0 && lc > 0.0);
+        let mut square_sse = i64::MAX;
+        let mut best_cost = f64::INFINITY;
+        let mut winner = None;
         let mut e_max = e0;
         for (i, &leg) in legs.iter().enumerate() {
             if i > 0 {
@@ -639,108 +795,109 @@ impl<'a> LossyTile<'a> {
                 self.ent.cdfs.skip_stats = stats0;
                 self.ent.enc.begin_semantic_sink();
             }
-            self.decode_sb(bl, x8, y8, sz8, thr, lhb, Some(leg));
-            tokens.push(self.ent.enc.take_semantic());
-            stats.push(skip_stats_sub(&self.ent.cdfs.skip_stats, &stats0));
-            dists.push(self.trial_distortion(px, py, dim));
-            // Unification V5: the penalty is a plain-SSE quantity added to the
-            // trial axis, whose unit is `K_PART_LAMBDA` x wSSE
-            // (`trial_struct_wsse` lifts it there).
-            let unit = if crate::tuning::get().trial_struct_wsse {
-                f64::from(K_PART_LAMBDA)
+            let rect = matches!(leg, Part16::Horz | Part16::Vert);
+            let mut dist = [(0, 0); 4];
+            let mut bits = 0.0;
+            let partial = leg == Part16::Split && bound_split;
+            let complete = if partial {
+                let mut cursor = 0;
+                self.code_split_while(&n, |tile, qi| {
+                    dist[qi] = tile.trial_quadrant(px, py, dim / 2, qi);
+                    bits = tile.ent.enc.semantic_bits_since(&tile.trial_cost_tables(), &mut cursor, bits);
+                    let floor = tile.trial_cost(&dist, bits, lam, &planes, 1.0, 0.0);
+                    floor * (tune.trial_split_bias as f64) < best_cost
+                })
+            } else if rect && sse_gate != 0 {
+                self.emit_partition(&n, leg.symbol());
+                if self.trial_rect16(&n, leg == Part16::Vert, square_sse) {
+                    self.set_partition_ctx(&n, part_ctx_bytes(sz8, leg).unwrap());
+                    true
+                } else {
+                    false
+                }
             } else {
-                1.0
+                self.decode_sb(bl, x8, y8, sz8, thr, lhb, Some(leg));
+                true
             };
-            pens.push(if struct_k > 0.0 { struct_k * unit * self.trial_struct_penalty(px, py, dim) } else { 0.0 });
-            // The last leg's state is live; earlier legs need a snapshot to
-            // be restorable if they win.
-            snaps.push((i + 1 < legs.len()).then(|| self.trial_snapshot(x8, y8, sz8)));
             e_max = e_max.max(self.memo.emit_epoch.get());
-        }
-
-        let bits: Vec<f32> = {
-            let tables = self.trial_cost_tables();
-            tokens.iter().map(|t| t.estimate_bits(&tables)).collect()
-        };
-        let tune = crate::tuning::get();
-        let split_bias = tune.trial_split_bias as f64;
-        let rect_bias = tune.trial_rect_bias as f64;
-        let rect_dy_w = tune.trial_rect_dy_w as f64;
-        let is_rect = |leg: Part16| matches!(leg, Part16::Horz | Part16::Vert);
-        let mut costs: Vec<f64> = legs
-            .iter()
-            .enumerate()
-            .map(|(i, &leg)| {
-                let dy_w = if is_rect(leg) { rect_dy_w } else { 1.0 };
-                let j = self.trial_cost(&dists[i], bits[i], px, py, dim, dy_w, pens[i]);
-                match leg {
-                    Part16::Split => j * split_bias,
-                    Part16::Horz | Part16::Vert => j * rect_bias,
-                    _ => j,
-                }
-            })
-            .collect();
-        let sse_gate = self.trial_sse_gate();
-        if sse_gate != 0 && legs.iter().any(|&l| is_rect(l)) {
-            // A square leg's luma SSE bounds what a rect may spend: the
-            // best-cost square's (1) or the lower of the squares' (2).
-            let squares = (0..legs.len()).filter(|&i| !is_rect(legs[i]));
-            let sq_dy = if sse_gate == 1 {
-                let best_sq = squares
-                    .min_by(|&a, &b| costs[a].total_cmp(&costs[b]))
-                    .expect("a square leg is always present");
-                Self::trial_luma_sse(&dists[best_sq])
+            let tokens = self.ent.enc.take_semantic();
+            if !complete {
+                continue;
+            }
+            if !partial {
+                dist = std::array::from_fn(|qi| self.trial_quadrant(px, py, dim / 2, qi));
+                bits = tokens.estimate_bits(&self.trial_cost_tables());
+            }
+            let penalty = if struct_k > 0.0 {
+                struct_k * unit * self.trial_struct_penalty(px, py, dim)
             } else {
-                squares
-                    .map(|i| Self::trial_luma_sse(&dists[i]))
-                    .min()
-                    .expect("a square leg is always present")
+                0.0
             };
-            for i in 0..legs.len() {
-                if is_rect(legs[i]) && Self::trial_luma_sse(&dists[i]) > sq_dy {
-                    costs[i] = f64::INFINITY;
+            let weight = if rect { tune.trial_rect_dy_w as f64 } else { 1.0 };
+            let bias = match leg {
+                Part16::Split => tune.trial_split_bias as f64,
+                Part16::Horz | Part16::Vert => tune.trial_rect_bias as f64,
+                _ => 1.0,
+            };
+            let cost = self.trial_cost(&dist, bits, lam, &planes, weight, penalty) * bias;
+            // Gate 1 uses the best-cost square's error. Gate 2 uses the
+            // minimum square error, even if the lower-error square lost.
+            if !rect && sse_gate != 0 {
+                if sse_gate != 1 {
+                    square_sse = square_sse.min(Self::trial_luma_sse(&dist));
+                } else if i == 0 || cost.total_cmp(&best_cost).is_lt() {
+                    square_sse = Self::trial_luma_sse(&dist);
                 }
             }
-        }
-        let mut win = 0usize;
-        for i in 1..legs.len() {
-            if costs[i] < costs[win] {
-                win = i;
+            if i == 0 || cost < best_cost {
+                best_cost = cost;
+                let stats = skip_stats_sub(&self.ent.cdfs.skip_stats, &stats0);
+                if let Some((_, _, Some(old))) = winner.take() {
+                    self.run.snapshots.push(old);
+                }
+                let snap = (i + 1 < legs.len()).then(|| self.trial_snapshot(x8, y8, sz8));
+                winner = Some((tokens, stats, snap));
             }
         }
-        if win + 1 < legs.len() {
-            let snap = snaps[win].take().expect("non-final leg has a snapshot");
+        let (tokens, stats, snap) = winner.expect("first square always finishes");
+        if let Some(snap) = snap {
             self.trial_restore(x8, y8, sz8, &snap);
+            self.run.snapshots.push(snap);
         }
-        let tokens = tokens.swap_remove(win);
-        let stats = stats[win];
+        self.run.snapshots.push(snap0);
         // Every memo entry now refers to a superseded reconstruction, exactly
         // as after any emitted block.
         self.memo.emit_epoch.set(e_max + 1);
 
-        // Live entropy state back; commit the winner's symbols through it.
+        // Commit the winner once. With a shared CDF bank the last leg's
+        // skip counts are still present, so first restore the parent's counts.
         std::mem::swap(&mut self.ent.enc, &mut enc);
-        std::mem::swap(&mut self.ent.cdfs, &mut *cdfs);
         self.run.trial_enc = Some(enc);
-        self.run.trial_cdfs = Some(cdfs);
-        let mut slots = self.ent.cdfs.semantic_slots();
-        self.ent.enc.replay_semantic(&tokens, &mut slots);
+        if let Some(mut cdfs) = live_cdfs {
+            std::mem::swap(&mut self.ent.cdfs, &mut *cdfs);
+            self.run.trial_cdfs = Some(cdfs);
+            let mut slots = self.ent.cdfs.semantic_slots();
+            self.ent.enc.replay_semantic(&tokens, &mut slots);
+        } else {
+            self.ent.cdfs.skip_stats = stats0;
+            self.ent.enc.append_semantic(&tokens);
+        }
         skip_stats_add(&mut self.ent.cdfs.skip_stats, &stats);
     }
 
-    /// The partitions the trial codes for real at a node of `sz8` 8px units:
-    /// NONE and SPLIT always; with `trial_rect`, HORZ and VERT at the 16x16
-    /// node where this chroma format has the emitter (VERT is spec-forbidden
-    /// at 4:2:2).
-    fn trial_legs(&self, sz8: usize, skip_none: bool) -> Vec<Part16> {
-        let mut legs = if skip_none { vec![Part16::Split] } else { vec![Part16::None, Part16::Split] };
-        if sz8 == 2 && self.trial_rect_on() {
-            legs.push(Part16::Horz);
-            if !self.cfg.is_422() {
-                legs.push(Part16::Vert);
-            }
-        }
-        legs
+    /// Square legs precede the optional rectangles. VERT is forbidden
+    /// for 4:2:2. The proxy may already have ruled out NONE.
+    fn trial_legs(&self, n: &Node, skip_none: bool) -> &'static [Part16] {
+        const LEGS: [Part16; 4] = [Part16::None, Part16::Split, Part16::Horz, Part16::Vert];
+        let end = if n.sz8 != 2 || !self.trial_rect_on()
+            || (!skip_none && self.prune_contour_trial(n.x8 * 8, n.y8 * 8, 16))
+        {
+            2
+        } else if self.cfg.is_422() {
+            3
+        } else {
+            4
+        };
+        &LEGS[usize::from(skip_none)..end]
     }
 }
-

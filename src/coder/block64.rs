@@ -826,17 +826,8 @@ impl<'a> LossyTile<'a> {
     /// The tile's IntraBC hash index (built on first use; every position when
     /// odd DVs are allowed, else the chroma-parity grid).
     fn ibc_index_ref(&self) -> Option<&LossyIbcIndex> {
-        let odd_ok = self.ibc_odd_dv_allowed();
         Some(self.cfg.ibc_index?.get_or_init(|| {
-            let sub = if self.cfg.is_mono() || odd_ok {
-                (0, 0)
-            } else {
-                (
-                    self.cfg.chroma.sub_x(),
-                    self.cfg.chroma.sub_y(),
-                )
-            };
-            LossyIbcIndex::build(self.cfg.src, self.cfg.w, self.cfg.h, sub)
+            LossyIbcIndex::build(self.cfg.src, self.cfg.w, self.cfg.h, self.cfg.chroma.ibc_index_sub())
         }))
     }
 
@@ -1015,7 +1006,7 @@ impl<'a> LossyTile<'a> {
         let (lcf, lrr, lbits): (Vec<i32>, Vec<i32>, f32) = if size == 16 {
             let r: &[i32; 256] = resid[..].try_into().unwrap();
             let (mut cf, tf) = self.k.dct.dct16x16_t(r, &self.ctx.quant);
-            trellis_optimize_ctx(
+            let rate_scan = trellis_optimize_ctx(
                 &mut cf,
                 &tf,
                 dcq,
@@ -1025,6 +1016,7 @@ impl<'a> LossyTile<'a> {
                 16,
                 16,
                 c,
+                self.coef_cost_tables(),
                 2,
                 0,
                 &c.eob_bin_256_l,
@@ -1033,12 +1025,12 @@ impl<'a> LossyTile<'a> {
                 self.ctx.quant.qidx() as i32,
             );
             let rr = self.k.idct.idct_dequant_16x16(&cf, &self.ctx.quant);
-            let bits = self.luma_bits_inter(&cf, &SCAN_16X16, 16, px, py);
+            let bits = self.luma_bits_inter(&cf, rate_scan, 16, px, py);
             (cf.to_vec(), rr.to_vec(), bits)
         } else {
             let r: &[i32; 1024] = resid[..].try_into().unwrap();
             let (mut cf, tf) = self.k.dct.dct32x32_t(r, &self.ctx.quant);
-            trellis_optimize_ctx(
+            let rate_scan = trellis_optimize_ctx(
                 &mut cf,
                 &tf,
                 dcq,
@@ -1048,6 +1040,7 @@ impl<'a> LossyTile<'a> {
                 32,
                 32,
                 c,
+                self.coef_cost_tables(),
                 3,
                 0,
                 &c.eob_bin_1024_l,
@@ -1056,7 +1049,7 @@ impl<'a> LossyTile<'a> {
                 self.ctx.quant.qidx() as i32,
             );
             let rr = self.k.idct.idct_dequant_32x32(&cf, &self.ctx.quant);
-            let bits = self.luma_bits_inter(&cf, &SCAN_32X32, 32, px, py);
+            let bits = self.luma_bits_inter(&cf, rate_scan, 32, px, py);
             (cf.to_vec(), rr.to_vec(), bits)
         };
         // The node's other candidates (NONE / SPLIT / rect proxies) carry the
@@ -1641,6 +1634,7 @@ impl<'a> LossyTile<'a> {
                 32,
                 32,
                 self.dcdf(),
+                self.coef_cost_tables(),
                 4,
                 0,
                 &self.dcdf().eob_bin_1024_l,
@@ -1751,7 +1745,7 @@ impl<'a> LossyTile<'a> {
                 let sk = self.skip_ctx_split(qbx4, qby4, 4, 4);
                 let ds = self.dc_sign_ctx_span(0, qbx4, qby4, 4, 4);
                 let (mut q, tf) = self.k.dct.dct16x16_t(&resid, &self.ctx.quant);
-                trellis_optimize_ctx(
+                let rate_scan = trellis_optimize_ctx(
                     &mut q,
                     &tf,
                     dcq,
@@ -1761,6 +1755,7 @@ impl<'a> LossyTile<'a> {
                     16,
                     16,
                     self.dcdf(),
+                    self.coef_cost_tables(),
                     2,
                     0,
                     &self.dcdf().eob_bin_256_l,
@@ -1772,7 +1767,7 @@ impl<'a> LossyTile<'a> {
                 dist += self.luma_pick_distortion(metric, bx, by, 16, 16, acq, &pred[..], 0, &rr[..]);
                 bits += self.luma_bits_ctx_bounded(
                     &q,
-                    &SCAN_16X16,
+                    rate_scan,
                     16,
                     bx,
                     by,
@@ -1782,7 +1777,7 @@ impl<'a> LossyTile<'a> {
                     ds,
                     f32::INFINITY,
                 );
-                let res_ctx = Self::coef_res_ctx(&q, &SCAN_16X16);
+                let res_ctx = Self::coef_res_ctx(&q);
                 self.ctx.a_coef[0][qbx4..qbx4 + 4].fill(res_ctx);
                 self.ctx.l_coef[0][qby4..qby4 + 4].fill(res_ctx);
                 for ry in 0..16 {
@@ -1937,6 +1932,7 @@ impl<'a> LossyTile<'a> {
                         32,
                         32,
                         self.dcdf(),
+                        self.coef_cost_tables(),
                         3,
                         0,
                         &self.dcdf().eob_bin_1024_l,
@@ -2040,7 +2036,7 @@ impl<'a> LossyTile<'a> {
             let mut resid = self.sbuf_i1024();
             self.k.rd.residual_pred(&mut resid[..], &pred[..], &self.cfg.src[0], self.cfg.w, bx, by, 32, 32);
             let (mut cf, tf) = self.k.dct.dct32x32_t(&resid, &self.ctx.quant);
-            trellis_optimize_ctx(
+            let rate_scan = trellis_optimize_ctx(
                 &mut cf,
                 &tf,
                 dcq,
@@ -2050,6 +2046,7 @@ impl<'a> LossyTile<'a> {
                 32,
                 32,
                 self.dcdf(),
+                self.coef_cost_tables(),
                 3,
                 0,
                 &self.dcdf().eob_bin_1024_l,
@@ -2063,7 +2060,7 @@ impl<'a> LossyTile<'a> {
             total += crate::partition_rd::rd_cost(
                 distortion,
                 mlam,
-                self.luma_bits(&cf, &SCAN_32X32, 32, bx, by, DC_PRED, 0),
+                self.luma_bits(&cf, rate_scan, 32, bx, by, DC_PRED, 0),
             );
             for row in 0..32 {
                 let dst = &mut self.ctx.recon[0][(by + row) * self.cfg.w + bx..][..32];
@@ -2116,7 +2113,7 @@ impl<'a> LossyTile<'a> {
                     32,
                 );
                 let (mut cf, tf) = self.k.dct.dct32x32_t(&resid, &self.ctx.quant);
-                trellis_optimize(&mut cf, &tf, dcq, acq, &SCAN_32X32, lam);
+                let rate_scan = trellis_optimize(&mut cf, &tf, dcq, acq, &SCAN_32X32, lam);
                 let rr = self.k.idct.idct_dequant_32x32(&cf, &self.ctx.quant);
                 let distortion = self.luma_partition_distortion(
                     bx,
@@ -2131,7 +2128,7 @@ impl<'a> LossyTile<'a> {
                 total += crate::partition_rd::rd_cost(
                     distortion,
                     mlam,
-                    self.luma_bits(&cf, &SCAN_32X32, 32, bx, by, m, 0),
+                    self.luma_bits(&cf, rate_scan, 32, bx, by, m, 0),
                 );
             }
             total += rate_cost(mlam, self.mode_bits(px, py, m));
@@ -2158,6 +2155,26 @@ impl<'a> LossyTile<'a> {
     }
 
     fn rd_cost_chroma64(&self, px: usize, py: usize, prdo: f32) -> f32 {
+        if !self.cfg.is_444() {
+            return self.rd_cost_chroma64_uncached(px, py, prdo);
+        }
+        // Each forced-NONE 4:4:4 child uses the same TX32 DC trial. Populate
+        // the child cache now, but keep the parent's plane-major sum,
+        // without the per-child mode fee or local weight.
+        let mut total = 0.0f32;
+        let mut v = [0.0; 4];
+        for (i, &(dx, dy)) in self.chroma64_geom(px, py).2.iter().enumerate() {
+            let score = self.chroma_proxy(px + dx, py + dy, 32, 32, prdo, false);
+            total += score.planes[0];
+            v[i] = score.planes[1];
+        }
+        for cost in v {
+            total += cost;
+        }
+        self.chroma_partition_weight_at(px, py, 64, 64) * total
+    }
+
+    fn rd_cost_chroma64_uncached(&self, px: usize, py: usize, prdo: f32) -> f32 {
         let (dcq, acq) = (self.ctx.cquant.dc_q() as f32, self.ctx.cquant.ac_q() as f32);
         let lam = self.trellis_lambda() * prdo;
         let mlam = self.mlam_c() * prdo;
@@ -2482,6 +2499,7 @@ impl<'a> LossyTile<'a> {
                     32,
                     32,
                     self.dcdf(),
+                    self.coef_cost_tables(),
                     3,
                     0,
                     &self.dcdf().eob_bin_1024_l,

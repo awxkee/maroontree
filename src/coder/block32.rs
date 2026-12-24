@@ -475,7 +475,7 @@ impl<'a> LossyTile<'a> {
         let mut resid = self.sbuf_i1024();
         self.k.rd.residual_dc(&mut resid[..], &self.cfg.src[0], self.cfg.w, px, py, 32, 32, dc);
         let (mut cf, tf) = self.k.dct.dct32x32_t(&resid, &self.ctx.quant);
-        trellis_optimize(&mut cf, &tf, dcq, acq, &SCAN_32X32, lam);
+        let rate_scan = trellis_optimize(&mut cf, &tf, dcq, acq, &SCAN_32X32, lam);
         let rr = self.k.idct.idct_dequant_32x32(&cf, &self.ctx.quant);
         let distortion = self.luma_partition_distortion(
             px,
@@ -490,7 +490,7 @@ impl<'a> LossyTile<'a> {
         crate::partition_rd::rd_cost(
             distortion,
             mlam,
-            self.luma_bits(&cf, &SCAN_32X32, 32, px, py, DC_PRED, 0),
+            self.luma_bits(&cf, rate_scan, 32, px, py, DC_PRED, 0),
         )
     }
 
@@ -565,7 +565,7 @@ impl<'a> LossyTile<'a> {
                 dc,
             );
             let (mut cf, tf) = self.k.dct.dct16x16_t(&resid, &self.ctx.quant);
-            trellis_optimize(&mut cf, &tf, dcq, acq, &SCAN_16X16, lam);
+            let rate_scan = trellis_optimize(&mut cf, &tf, dcq, acq, &SCAN_16X16, lam);
             let rr = self.k.idct.idct_dequant_16x16(&cf, &self.ctx.quant);
             let distortion = self.luma_partition_distortion(
                 px + sx,
@@ -580,7 +580,7 @@ impl<'a> LossyTile<'a> {
             total += crate::partition_rd::rd_cost(
                 distortion,
                 mlam,
-                self.luma_bits(&cf, &SCAN_16X16, 16, px + sx, py + sy, DC_PRED, 1),
+                self.luma_bits(&cf, rate_scan, 16, px + sx, py + sy, DC_PRED, 1),
             );
             if total > bound {
                 return total; // SPLIT already lost; skip the rest
@@ -661,7 +661,7 @@ impl<'a> LossyTile<'a> {
             let sk = self.skip_ctx_split(qbx4, qby4, 4, 4);
             let ds = self.dc_sign_ctx_span(0, qbx4, qby4, 4, 4);
             let (mut cf, tf) = self.k.dct.dct16x16_t(&resid, &self.ctx.quant);
-            trellis_optimize_ctx(
+            let rate_scan = trellis_optimize_ctx(
                 &mut cf,
                 &tf,
                 dcq,
@@ -671,6 +671,7 @@ impl<'a> LossyTile<'a> {
                 16,
                 16,
                 self.dcdf(),
+                self.coef_cost_tables(),
                 2,
                 0,
                 &self.dcdf().eob_bin_256_l,
@@ -682,7 +683,7 @@ impl<'a> LossyTile<'a> {
             sse_sum += sse_recon::<256, 16>(&self.k.rd, &pred, &rr, self.src_blk(0, bx, by, 16, 16), self.cfg.bd);
             bits_sum += self.luma_bits_ctx_bounded(
                 &cf,
-                &SCAN_16X16,
+                rate_scan,
                 16,
                 bx,
                 by,
@@ -692,7 +693,7 @@ impl<'a> LossyTile<'a> {
                 ds,
                 f32::INFINITY,
             );
-            let res_ctx = Self::coef_res_ctx(&cf, &SCAN_16X16);
+            let res_ctx = Self::coef_res_ctx(&cf);
             self.ctx.a_coef[0][qbx4..qbx4 + 4].fill(res_ctx);
             self.ctx.l_coef[0][qby4..qby4 + 4].fill(res_ctx);
             self.k.rd.reconstruct(
@@ -809,7 +810,7 @@ impl<'a> LossyTile<'a> {
                 32,
             );
             let (mut cf, tf) = self.k.dct.dct32x32_t(&resid, &self.ctx.quant);
-            if self.cfg.speed.per_candidate_rdoq_av1() {
+            let rate_scan = if self.cfg.speed.per_candidate_rdoq_av1() {
                 trellis_optimize_ctx(
                     &mut cf,
                     &tf,
@@ -820,18 +821,21 @@ impl<'a> LossyTile<'a> {
                     32,
                     32,
                     self.dcdf(),
+                    self.coef_cost_tables(),
                     3,
                     0,
                     &self.dcdf().eob_bin_1024_l,
                     self.dc_sign_ctx_32(0, px / 4, py / 4),
                     self.ctx.quant.qm_level(),
                     self.ctx.quant.qidx() as i32,
-                );
-            }
+                )
+            } else {
+                &SCAN_32X32
+            };
             let rr = self.k.idct.idct_dequant_32x32(&cf, &self.ctx.quant);
             let sse = sse_recon::<1024, 32>(&self.k.rd, &pred, &rr, self.src_blk(0, px, py, 32, 32), self.cfg.bd);
             let syntax_bits = self.luma_intra_syntax_bits(px, py, 32, 32, m, delta);
-            let bits = self.luma_bits(&cf, &SCAN_32X32, 32, px, py, m, 0) + syntax_bits;
+            let bits = self.luma_bits(&cf, rate_scan, 32, px, py, m, 0) + syntax_bits;
             let cost = rd_cost_i64(sse, mlam, bits);
             if cost < best_eff {
                 best_eff = cost;
@@ -878,10 +882,16 @@ impl<'a> LossyTile<'a> {
         let mut best_palette32: Option<LossyLumaPalette> = None;
         if self.try_palette()
             && let Some(hist) = block_color_histogram(&self.cfg.src[0], self.cfg.w, px, py, 32, 32)
+            && (joint_large || self.palette_can_win(px, py, 32, mlam, best_eff))
         {
             for (palette, pred) in
                 self.rank_luma_palette_candidates::<1024>(&hist, px, py, 32, 32, mlam * K_PART_LAMBDA)
             {
+                let mode_bits = self.mode_bits(px, py, DC_PRED);
+                let pal_bits = self.palette_rate_bits(px, py, &palette);
+                if !joint_large && rate_cost(mlam, mode_bits + pal_bits) >= best_eff {
+                    continue;
+                }
                 let mut resid = self.sbuf_i1024();
                 self.k.rd.residual_pred(
                     &mut resid[..],
@@ -894,7 +904,7 @@ impl<'a> LossyTile<'a> {
                     32,
                 );
                 let (mut cf, tf) = self.k.dct.dct32x32_t(&resid, &self.ctx.quant);
-                if self.cfg.speed.per_candidate_rdoq_av1() {
+                let rate_scan = if self.cfg.speed.per_candidate_rdoq_av1() {
                     trellis_optimize_ctx(
                         &mut cf,
                         &tf,
@@ -905,19 +915,22 @@ impl<'a> LossyTile<'a> {
                         32,
                         32,
                         self.dcdf(),
+                        self.coef_cost_tables(),
                         3,
                         0,
                         &self.dcdf().eob_bin_1024_l,
                         self.dc_sign_ctx_32(0, px / 4, py / 4),
                         self.ctx.quant.qm_level(),
                         self.ctx.quant.qidx() as i32,
-                    );
-                }
+                    )
+                } else {
+                    &SCAN_32X32
+                };
                 let rr = self.k.idct.idct_dequant_32x32(&cf, &self.ctx.quant);
                 let sse = sse_recon::<1024, 32>(&self.k.rd, &pred, &rr, self.src_blk(0, px, py, 32, 32), self.cfg.bd);
-                let bits = self.luma_bits(&cf, &SCAN_32X32, 32, px, py, DC_PRED, 0)
-                    + self.mode_bits(px, py, DC_PRED)
-                    + self.palette_rate_bits(px, py, &palette);
+                let bits = self.luma_bits(&cf, rate_scan, 32, px, py, DC_PRED, 0)
+                    + mode_bits
+                    + pal_bits;
                 let cost = rd_cost_i64(sse, mlam, bits);
                 if cost < best_eff {
                     best_eff = cost;
@@ -1014,7 +1027,7 @@ impl<'a> LossyTile<'a> {
                     32,
                 );
                 let (mut cf, tf) = self.k.dct.dct32x32_t(&resid, &self.ctx.quant);
-                trellis_optimize_ctx(
+                let rate_scan = trellis_optimize_ctx(
                     &mut cf,
                     &tf,
                     dcq,
@@ -1024,6 +1037,7 @@ impl<'a> LossyTile<'a> {
                     32,
                     32,
                     self.dcdf(),
+                    self.coef_cost_tables(),
                     3,
                     0,
                     &self.dcdf().eob_bin_1024_l,
@@ -1039,7 +1053,7 @@ impl<'a> LossyTile<'a> {
                 if !crate::tuning::get().filter_intra_rd_only && sse > best_dct_sse {
                     continue;
                 }
-                let bits = self.luma_bits(&cf, &SCAN_32X32, 32, px, py, DC_PRED, 0);
+                let bits = self.luma_bits(&cf, rate_scan, 32, px, py, DC_PRED, 0);
                 let syntax_bits = self.mode_bits(px, py, DC_PRED)
                     + cdf_cost(&self.dcdf().filter_intra[bsize], 1)
                     + cdf_cost(&self.dcdf().filter_intra_mode, filter_mode as usize);
@@ -1097,7 +1111,7 @@ impl<'a> LossyTile<'a> {
                     32,
                 );
                 let (mut cf, tf) = self.k.dct.dct32x32_t(&resid, &self.ctx.quant);
-                if self.cfg.speed.per_candidate_rdoq_av1() {
+                let rate_scan = if self.cfg.speed.per_candidate_rdoq_av1() {
                     trellis_optimize_ctx(
                         &mut cf,
                         &tf,
@@ -1108,17 +1122,20 @@ impl<'a> LossyTile<'a> {
                         32,
                         32,
                         self.dcdf(),
+                        self.coef_cost_tables(),
                         3,
                         0,
                         &self.dcdf().eob_bin_1024_l,
                         ds,
                         self.ctx.quant.qm_level(),
                         self.ctx.quant.qidx() as i32,
-                    );
-                }
+                    )
+                } else {
+                    &SCAN_32X32
+                };
                 let rr = self.k.idct.idct_dequant_32x32(&cf, &self.ctx.quant);
                 let sse = sse_recon::<1024, 32>(&self.k.rd, pred, &rr, self.src_blk(0, px, py, 32, 32), self.cfg.bd);
-                let bits = self.luma_bits(&cf, &SCAN_32X32, 32, px, py, best_mode, 0);
+                let bits = self.luma_bits(&cf, rate_scan, 32, px, py, best_mode, 0);
                 let cost = rd_cost_i64(sse, mlam, bits + cdf_cost(&ad_cdf, (d + 3) as usize));
                 if cost < best_ad_cost {
                     best_ad_cost = cost;
@@ -1141,6 +1158,7 @@ impl<'a> LossyTile<'a> {
                 32,
                 32,
                 self.dcdf(),
+                self.coef_cost_tables(),
                 3,
                 0,
                 &self.dcdf().eob_bin_1024_l,
@@ -1218,10 +1236,9 @@ impl<'a> LossyTile<'a> {
                     rd_cost_i64(whole_sse, mlam, whole_bits + self.tx_depth_bits(px, py, 32, 32, 0))
                 }
             };
-            let (cf16, sse_2, bits_2, d2_txtps, rec2) =
-                self.split32_depth2_try(px, py, best_mode, best_delta, have_tr, have_bl, lam, mlam);
-            let d2_rd = rd_cost_i64(sse_2, mlam, bits_2 + self.tx_depth_bits(px, py, 32, 32, 2));
-            if d2_rd < cur_rd {
+            if let Some((cf16, d2_txtps, rec2)) = self.split32_depth2_try(
+                px, py, best_mode, best_delta, have_tr, have_bl, lam, mlam, cur_rd,
+            ) {
                 tx_d2 = Some(d2_txtps);
                 tx_split = false;
                 *lcf = cf16;
@@ -1902,7 +1919,7 @@ impl<'a> LossyTile<'a> {
     /// per-TX prediction from the running recon with the grid edge-flag rule,
     /// per-TX txtp from the TX_8X8 intra set (DCT, ADST_ADST, ADST_DCT,
     /// DCT_ADST, IDTX, V_DCT, H_DCT), progressive coefficient contexts.
-    /// Returns (coefficients packed TX-raster-major, SSE, bits, per-TX txtps).
+    /// Returns packed coefficients, per-TX types and reconstruction on a win.
     /// Restores `self.recon` and the coefficient contexts.
     #[allow(clippy::too_many_arguments)]
     fn split32_depth2_try(
@@ -1915,7 +1932,14 @@ impl<'a> LossyTile<'a> {
         have_bl: bool,
         lam: f32,
         rd_lam: f32,
-    ) -> ([i32; 1024], i64, f32, [u8; 16], [u16; 1024]) {
+        best_rd: f32,
+    ) -> Option<([i32; 1024], [u8; 16], [u16; 1024])> {
+        let depth_bits = self.tx_depth_bits(px, py, 32, 32, 2);
+        if rate_cost(rd_lam, depth_bits) >= best_rd {
+            return None;
+        }
+        let exact_rate = !use_proxy_rate(self.cfg.speed);
+        let mut tx_floor = None;
         let mut saved = self.sbuf_u1024();
         for ry in 0..32 {
             saved[ry * 32..ry * 32 + 32]
@@ -1930,7 +1954,8 @@ impl<'a> LossyTile<'a> {
         let mut sse_sum = 0i64;
         let mut bits_sum = 0f32;
         let mut txtps = [1u8; 16];
-        for j in 0..4usize {
+        let mut wins = false;
+        'grid: for j in 0..4usize {
             for i in 0..4usize {
                 let ti = j * 4 + i;
                 let (bx, by) = (px + i * 8, py + j * 8);
@@ -1973,7 +1998,7 @@ impl<'a> LossyTile<'a> {
                 let sk = self.skip_ctx_split(qbx4, qby4, 2, 2);
                 let ds = self.dc_sign_ctx_span(0, qbx4, qby4, 2, 2);
                 let (mut cf, tf) = self.k.dct.dct8x8_t(&resid, &self.ctx.quant);
-                trellis_optimize_ctx(
+                let rate_scan = trellis_optimize_ctx(
                     &mut cf,
                     &tf,
                     dcq,
@@ -1983,6 +2008,7 @@ impl<'a> LossyTile<'a> {
                     8,
                     8,
                     self.dcdf(),
+                    self.coef_cost_tables(),
                     1,
                     0,
                     &self.dcdf().eob_bin_64_l,
@@ -1993,9 +2019,28 @@ impl<'a> LossyTile<'a> {
                 let rr = self.k.idct.idct_dequant_8x8(&cf, &self.ctx.quant);
                 let dct_sse = sse_recon::<64, 8>(&self.k.rd, &pred, &rr, self.src_blk(0, bx, by, 8, 8), self.cfg.bd);
                 let dct_bits =
-                    self.luma_bits_ctx_bounded(&cf, &SCAN_8X8, 8, bx, by, mode, 1, sk, ds, f32::INFINITY);
+                    self.luma_bits_ctx_bounded(&cf, rate_scan, 8, bx, by, mode, 1, sk, ds, f32::INFINITY);
                 let mut best = (cf, rr, dct_sse, dct_bits, 1u8);
-                for txtp in [4u8, 5, 6, 0, 2, 3] {
+                // On a zero DCT, other zero transforms tie. Any nonzero
+                // alternative pays for non-skip, type and EOB in that order.
+                // Both the mode and the decision CDF stay fixed across the grid.
+                let dct_zero = exact_rate && rate_scan.len() == 1 && cf[0] == 0;
+                let zero_wins = dct_zero && (self.k.rd.all_zero_i32(&resid) || {
+                    let (type_bits, eob_bits) = *tx_floor.get_or_insert_with(|| {
+                        let c = self.dcdf();
+                        let typ = [0, 2, 3, 4, 5, 6].into_iter()
+                            .map(|t| cdf_cost(&c.txtp[mode], t))
+                            .fold(f32::INFINITY, f32::min);
+                        let eob = (0..=6)
+                            .map(|t| cdf_cost(&c.eob_bin_64_l, t).min(cdf_cost(&c.eob_bin_64_l1d, t)))
+                            .fold(f32::INFINITY, f32::min);
+                        (typ, eob)
+                    });
+                    let bits = self.txb_skip_cost(1, sk, false) + type_bits + eob_bits;
+                    rd_cost_i64(dct_sse, rd_lam, dct_bits) <= rate_cost(rd_lam, bits)
+                });
+                let types: &[u8] = if zero_wins { &[] } else { &[4, 5, 6, 0, 2, 3] };
+                for &txtp in types {
                     let (mut acf, atf) = match txtp {
                         4 => self.k.dct.adst8x8_t(&resid, &self.ctx.quant),
                         5 => self.k.dct.adstdct8x8_t(&resid, &self.ctx.quant),
@@ -2004,7 +2049,10 @@ impl<'a> LossyTile<'a> {
                         2 => self.k.dct.fvdct8x8_t(&resid, &self.ctx.quant),
                         _ => self.k.dct.fhdct8x8_t(&resid, &self.ctx.quant),
                     };
-                    if txtp >= 4 {
+                    if dct_zero && acf[0] == 0 && self.k.rd.all_zero_i32(&acf) {
+                        continue;
+                    }
+                    let rate_scan = if txtp >= 4 {
                         trellis_optimize_ctx(
                             &mut acf,
                             &atf,
@@ -2015,14 +2063,17 @@ impl<'a> LossyTile<'a> {
                             8,
                             8,
                             self.dcdf(),
+                            self.coef_cost_tables(),
                             1,
                             0,
                             &self.dcdf().eob_bin_64_l,
                             ds,
                             self.ctx.quant.qm_level(),
                             self.ctx.quant.qidx() as i32,
-                        );
-                    }
+                        )
+                    } else {
+                        &SCAN_8X8
+                    };
                     let arr = match txtp {
                         4 => self.k.idct.iadst_dequant_8x8(&acf, &self.ctx.quant),
                         5 => self.k.idct.iadstdct_dequant_8x8(&acf, &self.ctx.quant),
@@ -2042,11 +2093,11 @@ impl<'a> LossyTile<'a> {
                     }
                     let bits_bound = (rd_cost_i64(best.2, rd_lam, best.3) - asse as f32) / rd_lam;
                     let abits = if txtp == 2 || txtp == 3 {
-                        self.luma_bits_1d_8x8(&acf, txtp == 2, bx, by, mode)
+                        self.luma_bits_1d_8x8(&acf, txtp == 2, sk, ds, mode)
                     } else {
                         self.luma_bits_ctx_bounded(
                             &acf,
-                            &SCAN_8X8,
+                            rate_scan,
                             8,
                             bx,
                             by,
@@ -2065,7 +2116,13 @@ impl<'a> LossyTile<'a> {
                 txtps[ti] = btxtp;
                 sse_sum += bsse;
                 bits_sum += bbits;
-                let res_ctx = Self::coef_res_ctx(&bcf, &SCAN_8X8);
+                // Later TXs only add distortion and rate. Keep the final
+                // addition order and restore both contexts even on a tie.
+                wins = rd_cost_i64(sse_sum, rd_lam, bits_sum + depth_bits) < best_rd;
+                if !wins {
+                    break 'grid;
+                }
+                let res_ctx = Self::coef_res_ctx(&bcf);
                 self.ctx.a_coef[0][qbx4..qbx4 + 2].fill(res_ctx);
                 self.ctx.l_coef[0][qby4..qby4 + 2].fill(res_ctx);
                 self.k.rd.reconstruct(
@@ -2082,17 +2139,20 @@ impl<'a> LossyTile<'a> {
             }
         }
         // The decoder-exact reconstruction of this trial, for the caller.
-        let mut rec = [0u16; 1024];
-        for ry in 0..32 {
-            rec[ry * 32..ry * 32 + 32].copy_from_slice(&self.ctx.recon[0][(py + ry) * self.cfg.w + px..][..32]);
-        }
+        let winner = wins.then(|| {
+            let mut rec = [0u16; 1024];
+            for ry in 0..32 {
+                rec[ry * 32..ry * 32 + 32].copy_from_slice(&self.ctx.recon[0][(py + ry) * self.cfg.w + px..][..32]);
+            }
+            (*cf16, txtps, rec)
+        });
         for ry in 0..32 {
             self.ctx.recon[0][(py + ry) * self.cfg.w + px..][..32]
                 .copy_from_slice(&saved[ry * 32..ry * 32 + 32]);
         }
         self.ctx.a_coef[0][bx4_0..bx4_0 + 8].copy_from_slice(&saved_a);
         self.ctx.l_coef[0][by4_0..by4_0 + 8].copy_from_slice(&saved_l);
-        (*cf16, sse_sum, bits_sum, txtps, rec)
+        winner
     }
 
     #[cfg(debug_assertions)]
@@ -2282,6 +2342,7 @@ impl<'a> LossyTile<'a> {
         // plain-DC chroma.
         let mut ccf = [self.sbuf_i1024(), self.sbuf_i1024()];
         let mut cdc = [0i32; 2];
+        let mut dc_preserved = [false; 2];
         for ci in 0..2 {
             let plane = ci + 1;
             let dc = self.k.intrapred.dc_pred_32x32(&self.ctx.recon[plane], self.cfg.w, px, py, self.cfg.bd as i32);
@@ -2312,13 +2373,16 @@ impl<'a> LossyTile<'a> {
                 px,
                 py,
             );
+            let unadjusted_dc = ccf[ci][0];
             self.k.rd.preserve_dc(&mut ccf[ci][0], &cresid[..]);
+            dc_preserved[ci] = ccf[ci][0] != unadjusted_dc;
         }
         // CfL: predict chroma from the reconstructed luma AC.
         let mut cfl_ccf = [self.sbuf_i1024(), self.sbuf_i1024()];
         let mut cfl_pred = [self.sbuf_i1024(), self.sbuf_i1024()];
         let mut cfl_a = [0i32; 2];
-        let (mut dc_cost, mut cfl_cost) = ([0f32; 2], [0f32; 2]);
+        let mut dc_rd = [(0i64, 0f32); 2];
+        let mut cfl_rd = [(0i64, 0f32); 2];
         let mlam = self.emit_mlam_c(x8 * 8, y8 * 8, 32);
         if self.cfg.speed.full_chroma_rdo() {
             let mut luma_rec = self.sbuf_u1024();
@@ -2341,11 +2405,15 @@ impl<'a> LossyTile<'a> {
                 let src = self.src_blk(plane, px, py, 32, 32);
                 let dcrr = self.k.idct.idct_dequant_32x32(&ccf[ci], &self.ctx.cquant);
                 let s = sse_recon::<1024, 32>(&self.k.rd, &[dc; 1024], &dcrr, src, self.cfg.bd);
-                dc_cost[ci] = rd_cost_i64(
-                    s,
-                    mlam,
-                    self.chroma_bits(&ccf[ci][..], &SCAN_32X32, 32, plane, px, py),
-                );
+                dc_rd[ci] = (s, self.chroma_bits(&ccf[ci][..], &SCAN_32X32, 32, plane, px, py));
+                // Alpha zero predicts DC and the refinement returns immediately.
+                // Reuse DC unless preserve_dc changed the trellis result.
+                if a_e[ci] == 0 && !dc_preserved[ci] {
+                    *cfl_ccf[ci] = *ccf[ci];
+                    cfl_pred[ci].fill(dc);
+                    cfl_rd[ci] = dc_rd[ci];
+                    continue;
+                }
                 let other = if ci == 0 { a_e[1] } else { cfl_a[0] };
                 let realise = |a: i32| {
                     let mut cpr = self.sbuf_i1024();
@@ -2354,7 +2422,7 @@ impl<'a> LossyTile<'a> {
                     let mut resid = self.sbuf_i1024();
                     self.k.rd.residual_pred_blk(&mut resid[..], &cpr[..], src);
                     let (mut q, qt) = self.k.dct.dct32x32_t(&resid, &self.ctx.cquant);
-                    self.chroma_rect_trellis(
+                    let rate_scan = self.chroma_rect_trellis(
                         &mut q,
                         &qt,
                         dcq,
@@ -2369,8 +2437,7 @@ impl<'a> LossyTile<'a> {
                     );
                     let rr = self.k.idct.idct_dequant_32x32(&q, &self.ctx.cquant);
                     let dist = sse_recon::<1024, 32>(&self.k.rd, &cpr, &rr, src, self.cfg.bd);
-                    let bits = self.chroma_bits(&q, &SCAN_32X32, 32, plane, px, py);
-                    let body = rd_cost_i64(dist, mlam, bits);
+                    let bits = self.chroma_bits(&q, rate_scan, 32, plane, px, py);
                     let pair = if ci == 0 { [a, other] } else { [other, a] };
                     let cost = cfl_alpha_walk_cost(
                         dist,
@@ -2378,20 +2445,22 @@ impl<'a> LossyTile<'a> {
                         bits,
                         self.uv_mode_bits(y_mode, CFL_PRED, Some(pair)),
                     );
-                    (cost, (q, cpr, body))
+                    (cost, (q, cpr, (dist, bits)))
                 };
                 let (c0, p0) = realise(a_e[ci]);
-                let (a, (q, cpr, body)) =
+                let (a, (q, cpr, rd)) =
                     cfl_alpha_rd_refine(a_e[ci], c0, p0, steps, realise);
                 cfl_a[ci] = a;
                 *cfl_ccf[ci] = q;
                 *cfl_pred[ci] = *cpr;
-                cfl_cost[ci] = body;
+                cfl_rd[ci] = rd;
             }
         }
         // CfL signaling costs extra (sign + per-plane alpha); only use it when
         // it beats plain DC on both planes' summed cost by that overhead.
         let cfl_sig = self.uv_mode_bits(y_mode, CFL_PRED, Some(cfl_a));
+        let dc_cost = dc_rd.map(|(sse, bits)| rd_cost_i64(sse, mlam, bits));
+        let cfl_cost = cfl_rd.map(|(sse, bits)| rd_cost_i64(sse, mlam, bits));
         // Let the RD comparison decide DC-vs-CfL across the whole quality range;
         // the old `acq > 300` gate suppressed CfL exactly where it helps most
         // (high quality). block8/block16 already dropped it — this path was the
@@ -2430,7 +2499,7 @@ impl<'a> LossyTile<'a> {
             let acq2 = self.ctx.cquant.ac_q() as f32;
             let lam2 = self.trellis_lambda();
             let mlam = self.mlam_c() * (self.emit_mlam(x8 * 8, y8 * 8, 32) / self.mlam());
-            // R-D of the current winner (DC or CfL), residual already in `cf_use`.
+            // Reprice the winner under the directional lambda in mode, U, V order.
             let mut cur_total = 0f32;
             cur_total += rate_cost(
                 mlam,
@@ -2440,20 +2509,9 @@ impl<'a> LossyTile<'a> {
                     self.uv_mode_bits(y_mode, DC_PRED, None)
                 },
             );
-            for ci in 0..2 {
-                let plane = ci + 1;
-                let rr = self.k.idct.idct_dequant_32x32(&cf_use[ci], &self.ctx.cquant);
-                let cur_pred = if use_cfl {
-                    *cfl_pred[ci]
-                } else {
-                    [pred_dc[ci]; 1024]
-                };
-                let sse = sse_recon::<1024, 32>(&self.k.rd, &cur_pred, &rr, self.src_blk(plane, px, py, 32, 32), self.cfg.bd);
-                cur_total += rd_cost_i64(
-                    sse,
-                    mlam,
-                    self.chroma_bits(&cf_use[ci][..], &SCAN_32X32, 32, plane, px, py),
-                );
+            let base_rd = if use_cfl { cfl_rd } else { dc_rd };
+            for (sse, bits) in base_rd {
+                cur_total += rd_cost_i64(sse, mlam, bits);
             }
 
             let mut best_total = cur_total;
@@ -2497,6 +2555,10 @@ impl<'a> LossyTile<'a> {
                 let sig_bits = self.uv_mode_bits(y_mode, cand, None);
                 let mut cand_total = rate_cost(mlam, sig_bits);
                 for ci in 0..2 {
+                    // Remaining costs are nonnegative and ties keep the incumbent.
+                    if cand_total >= best_total {
+                        break;
+                    }
                     let plane = ci + 1;
                     self.k.intrapred.predict_nd(
                         cand,
@@ -2527,7 +2589,7 @@ impl<'a> LossyTile<'a> {
                     );
                     // Forced DCT_DCT at 32x32 (spec), regardless of uv_mode.
                     let (mut q, qt) = self.k.dct.dct32x32_t(&resid, &self.ctx.cquant);
-                    self.chroma_rect_trellis(
+                    let rate_scan = self.chroma_rect_trellis(
                         &mut q,
                         &qt,
                         dcq2,
@@ -2547,7 +2609,7 @@ impl<'a> LossyTile<'a> {
                     cand_total += rd_cost_i64(
                         sse,
                         mlam,
-                        self.chroma_bits(&q, &SCAN_32X32, 32, plane, px, py),
+                        self.chroma_bits(&q, rate_scan, 32, plane, px, py),
                     );
                 }
                 if cand_total < best_total {
@@ -2571,6 +2633,9 @@ impl<'a> LossyTile<'a> {
                     let mut cand_pred = [self.sbuf_i1024(), self.sbuf_i1024()];
                     let mut cand_total = rate_cost(mlam, base_sig + cdf_cost(ad, (d + 3) as usize));
                     for ci in 0..2 {
+                        if cand_total >= best_total {
+                            break;
+                        }
                         let plane = ci + 1;
                         self.k.intrapred.predict_nd_ad(
                             cand,
@@ -2592,12 +2657,12 @@ impl<'a> LossyTile<'a> {
                         let mut resid = self.sbuf_i1024();
                         self.k.rd.residual_pred(&mut resid[..], &cand_pred[ci][..], &self.cfg.src[plane], self.cfg.w, px, py, 32, 32);
                         let (mut q, qt) = self.k.dct.dct32x32_t(&resid, &self.ctx.cquant);
-                        self.chroma_rect_trellis(&mut q, &qt, dcq2, acq2, &SCAN_32X32, lam2, 32, 32, plane, px, py);
+                        let rate_scan = self.chroma_rect_trellis(&mut q, &qt, dcq2, acq2, &SCAN_32X32, lam2, 32, 32, plane, px, py);
                         self.k.rd.preserve_dc(&mut q[0], &resid[..]);
                         let rr = self.k.idct.idct_dequant_32x32(&q, &self.ctx.cquant);
                         let sse = sse_recon::<1024, 32>(&self.k.rd, &cand_pred[ci], &rr, self.src_blk(plane, px, py, 32, 32), self.cfg.bd);
                         *cand_ccf[ci] = q;
-                        cand_total += rd_cost_i64(sse, mlam, self.chroma_bits(&q, &SCAN_32X32, 32, plane, px, py));
+                        cand_total += rd_cost_i64(sse, mlam, self.chroma_bits(&q, rate_scan, 32, plane, px, py));
                     }
                     if cand_total < best_total {
                         best_total = cand_total;
@@ -2616,38 +2681,6 @@ impl<'a> LossyTile<'a> {
             // UV palette candidates (4:4:4): exact, else lossy k-means
             // clusterings priced with real chroma SSE (see the 16x16 twin).
             if self.try_palette() {
-                let exact = exact_uv_palette(&self.cfg.src[1], &self.cfg.src[2], self.cfg.w, px, py, 32, 32);
-                let pcands: Vec<LossyUvPalette> = if let Some(up) = exact {
-                    vec![up]
-                } else {
-                    // Lossy candidates re-enabled 2026-07-23 WITH residual
-                    // coding (below): the palette is now a PREDICTOR — the
-                    // coded residual repairs the chroma flattening that made
-                    // zero-residual lossy palettes SS2-fatal in both prior
-                    // attempts. This is aom's mechanism (490 UV palettes on
-                    // kodak20 q93, all carrying coefficients).
-                    let uv_hist = uv_pair_histogram(&self.cfg.src[1], &self.cfg.src[2], self.cfg.w, px, py, 32, 32);
-                    let uv_map_opts = self.uv_palette_map_opts();
-                    [(8usize, false), (4, false), (8, true), (4, true)]
-                        .iter()
-                        .filter_map(|&(k, top)| {
-                            lossy_uv_palette_from_hist(
-                                &self.k.kmeans,
-                                &uv_hist,
-                                &self.cfg.src[1],
-                                &self.cfg.src[2],
-                                self.cfg.w,
-                                px,
-                                py,
-                                32,
-                                32,
-                                k,
-                                top,
-                                &uv_map_opts,
-                            )
-                        })
-                        .collect()
-                };
                 #[allow(clippy::type_complexity)]
                 let mut win: Option<(
                     f32,
@@ -2655,7 +2688,7 @@ impl<'a> LossyTile<'a> {
                     [SBuf<[i32; 1024]>; 2],
                     [SBuf<[i32; 1024]>; 2],
                 )> = None;
-                for up in pcands {
+                for up in self.uv_palette_candidates(px, py, 32) {
                     // Residual-over-palette (see the 16x16 twin).
                     let (dcq2, acq2) = (self.ctx.cquant.dc_q() as f32, self.ctx.cquant.ac_q() as f32);
                     let mut pal_pred = [self.sbuf_i1024(), self.sbuf_i1024()];
@@ -2687,11 +2720,11 @@ impl<'a> LossyTile<'a> {
                         let plane = ci + 1;
                         let resid = &resids[ci];
                         let (mut q, qt) = self.k.dct.dct32x32_t(resid, &self.ctx.cquant);
-                        trellis_optimize(&mut q, &qt, dcq2, acq2, &SCAN_32X32, self.trellis_lambda());
+                        let rate_scan = trellis_optimize(&mut q, &qt, dcq2, acq2, &SCAN_32X32, self.trellis_lambda());
                         let rr = self.k.idct.idct_dequant_32x32(&q, &self.ctx.cquant);
                         sse += self.k.rd.sse_recon(&pal_pred[ci][..], &rr, self.src_blk(plane, px, py, 32, 32), self.cfg.bd);
                         *pal_ccf[ci] = q;
-                        bits += self.chroma_bits(&q, &SCAN_32X32, 32, plane, px, py);
+                        bits += self.chroma_bits(&q, rate_scan, 32, plane, px, py);
                     }
                     let cand_total = rd_cost_i64(sse, mlam, bits);
                     if cand_total < best_total && win.as_ref().is_none_or(|w| cand_total < w.0) {
@@ -2816,6 +2849,11 @@ impl<'a> LossyTile<'a> {
         // DC path.
         let mut ccf_dc = [self.sbuf_i256(), self.sbuf_i256()];
         let mut dc_preds = [0i32; 2];
+        let mlam = self.emit_mlam_c(x8 * 8, y8 * 8, 32);
+        let mut rr_dc = [self.sbuf_i256(), self.sbuf_i256()];
+        let mut dc_total = 0f32;
+        let mut dc_preserved = [false; 2];
+        let mut dc_cost = [0f32; 2];
         for ci in 0..2 {
             let plane = ci + 1;
             let dc = self.k.intrapred.dc_pred_16x16(&self.ctx.recon[plane], self.cfg.cw, cx, cy, self.cfg.bd as i32);
@@ -2833,7 +2871,7 @@ impl<'a> LossyTile<'a> {
             );
             let (q, qt) = self.k.dct.dct16x16_t(&resid, &self.ctx.cquant);
             *ccf_dc[ci] = q;
-            self.chroma_rect_trellis(
+            let rate_scan = self.chroma_rect_trellis(
                 &mut ccf_dc[ci][..],
                 &qt,
                 dcq,
@@ -2846,27 +2884,17 @@ impl<'a> LossyTile<'a> {
                 cx,
                 cy,
             );
+            let unadjusted_dc = ccf_dc[ci][0];
             self.k.rd.preserve_dc(&mut ccf_dc[ci][0], &resid[..]);
-        }
-        // SMOOTH_V chroma derives ADST_DCT (a 2D tx -> default scan and coef
-        // contexts identical to DCT_DCT; only the transform differs). Forward with
-        // adstdct16x16_t and reconstruct with iadstdct_dequant_16x16 to match the
-        // decoder's derived chroma txtp. Offered at every quality; the Lagrangian
-        // R-D decision below selects it only when it truly wins.
-        // DC baseline R-D (libaom-style: SSE + mlam*coeff_bits over U+V).
-        let mlam = self.emit_mlam_c(x8 * 8, y8 * 8, 32);
-        let mut rr_dc = [self.sbuf_i256(), self.sbuf_i256()];
-        let mut dc_total = 0f32;
-        for ci in 0..2 {
-            let plane = ci + 1;
+            dc_preserved[ci] = ccf_dc[ci][0] != unadjusted_dc;
             *rr_dc[ci] = self.k.idct.idct_dequant_16x16(&ccf_dc[ci], &self.ctx.cquant);
-            let dc = dc_preds[ci];
             let sse = sse_recon::<256, 16>(&self.k.rd, &[dc; 256], &rr_dc[ci], self.src_blk(plane, cx, cy, 16, 16), self.cfg.bd);
-            dc_total += rd_cost_i64(
+            dc_cost[ci] = rd_cost_i64(
                 sse,
                 mlam,
-                self.chroma_bits(&ccf_dc[ci][..], &SCAN_16X16, 16, plane, cx, cy),
+                self.chroma_bits(&ccf_dc[ci][..], rate_scan, 16, plane, cx, cy),
             );
+            dc_total += dc_cost[ci];
         }
         // Directional / smooth chroma modes (PAETH/SMOOTH/SMOOTH_V/SMOOTH_H), each
         // with its decoder-derived chroma tx. Winner must beat DC on the R-D metric.
@@ -2898,8 +2926,20 @@ impl<'a> LossyTile<'a> {
                 self.k.intrapred.cfl_best_alpha(&ac[..], self.src_blk(ci + 1, cx, cy, 16, 16), dc_preds[ci], self.cfg.bd)
             });
             for ci in 0..2 {
+                if a_e == [0, 0] {
+                    break; // Both alphas stay zero, so CfL cannot win.
+                }
                 let plane = ci + 1;
                 let dc = dc_preds[ci];
+                // Zero alpha never refines. Reuse the DC transform if
+                // preserve_dc left its quantized levels unchanged.
+                if a_e[ci] == 0 && !dc_preserved[ci] {
+                    *cfl_ccf[ci] = *best_ccf[ci];
+                    *cfl_rr[ci] = *best_rr[ci];
+                    cfl_px[ci].fill(dc);
+                    cfl_body += dc_cost[ci];
+                    continue;
+                }
                 let src = self.src_blk(plane, cx, cy, 16, 16);
                 let other = if ci == 0 { a_e[1] } else { cfl_a[0] };
                 let realise = |a: i32| {
@@ -2908,7 +2948,7 @@ impl<'a> LossyTile<'a> {
                     let mut resid = self.sbuf_i256();
                     self.k.rd.residual_pred_blk(&mut resid[..], &cpr[..], src);
                     let (mut q, qt) = self.k.dct.dct16x16_t(&resid, &self.ctx.cquant);
-                    self.chroma_rect_trellis(
+                    let rate_scan = self.chroma_rect_trellis(
                         &mut q,
                         &qt,
                         dcq,
@@ -2923,7 +2963,7 @@ impl<'a> LossyTile<'a> {
                     );
                     let rr = self.k.idct.idct_dequant_16x16(&q, &self.ctx.cquant);
                     let dist = sse_recon::<256, 16>(&self.k.rd, &cpr, &rr, src, self.cfg.bd);
-                    let bits = self.chroma_bits(&q, &SCAN_16X16, 16, plane, cx, cy);
+                    let bits = self.chroma_bits(&q, rate_scan, 16, plane, cx, cy);
                     let body = rd_cost_i64(dist, mlam, bits);
                     let pair = if ci == 0 { [a, other] } else { [other, a] };
                     let cost = cfl_alpha_walk_cost(
@@ -2955,6 +2995,9 @@ impl<'a> LossyTile<'a> {
                 sv_preds = cfl_px;
             }
         }
+        // DC and CfL above are relative to the DC mode price. The
+        // directional trials below include the full UV mode symbol.
+        best_total += rate_cost(mlam, self.uv_mode_bits(y_mode, DC_PRED, None));
         // D45/D67/D203 read the top-right / bottom-left edge. A square leaf's
         // single chroma transform inherits the luma leaf's edge flags (dav1d
         // recon_tmpl.c `uv_sb_has_tr/bl`), so they predict exactly here.
@@ -2991,6 +3034,9 @@ impl<'a> LossyTile<'a> {
             let sig_bits = self.uv_mode_bits(y_mode, cand, None);
             let mut cand_total = rate_cost(mlam, sig_bits);
             for ci in 0..2 {
+                if cand_total >= best_total {
+                    break;
+                }
                 let plane = ci + 1;
                 self.k.intrapred.predict_nd(
                     cand,
@@ -3020,7 +3066,7 @@ impl<'a> LossyTile<'a> {
                     16,
                 );
                 let (mut q, qt) = fwd_chroma_16x16(&self.k.dct, tx, &resid, &self.ctx.cquant);
-                self.chroma_rect_trellis(
+                let rate_scan = self.chroma_rect_trellis(
                     &mut q,
                     &qt,
                     dcq,
@@ -3040,7 +3086,7 @@ impl<'a> LossyTile<'a> {
                 cand_total += rd_cost_i64(
                     sse,
                     mlam,
-                    self.chroma_bits(&q, &SCAN_16X16, 16, plane, cx, cy),
+                    self.chroma_bits(&q, rate_scan, 16, plane, cx, cy),
                 );
             }
             if cand_total < best_total {
@@ -3070,6 +3116,9 @@ impl<'a> LossyTile<'a> {
                 let mut cand_pred = [self.sbuf_i256(), self.sbuf_i256()];
                 let mut cand_total = rate_cost(mlam, base_sig + cdf_cost(ad, (d + 3) as usize));
                 for ci in 0..2 {
+                    if cand_total >= best_total {
+                        break;
+                    }
                     let plane = ci + 1;
                     self.k.intrapred.predict_nd_ad(
                         cand,
@@ -3091,12 +3140,12 @@ impl<'a> LossyTile<'a> {
                     let mut resid = self.sbuf_i256();
                     self.k.rd.residual_pred(&mut resid[..], &cand_pred[ci][..], &self.cfg.src[plane], self.cfg.cw, cx, cy, 16, 16);
                     let (mut q, qt) = fwd_chroma_16x16(&self.k.dct, tx, &resid, &self.ctx.cquant);
-                    self.chroma_rect_trellis(&mut q, &qt, dcq, acq, &SCAN_16X16, lam, 16, 16, plane, cx, cy);
+                    let rate_scan = self.chroma_rect_trellis(&mut q, &qt, dcq, acq, &SCAN_16X16, lam, 16, 16, plane, cx, cy);
                     self.k.rd.preserve_dc(&mut q[0], &resid[..]);
                     *cand_ccf[ci] = q;
                     *cand_rr[ci] = inv_chroma_16x16(&self.k.idct, tx, &q, &self.ctx.cquant);
                     let sse = sse_recon::<256, 16>(&self.k.rd, &cand_pred[ci], &cand_rr[ci], self.src_blk(plane, cx, cy, 16, 16), self.cfg.bd);
-                    cand_total += rd_cost_i64(sse, mlam, self.chroma_bits(&q, &SCAN_16X16, 16, plane, cx, cy));
+                    cand_total += rd_cost_i64(sse, mlam, self.chroma_bits(&q, rate_scan, 16, plane, cx, cy));
                 }
                 if cand_total < best_total {
                     best_total = cand_total;

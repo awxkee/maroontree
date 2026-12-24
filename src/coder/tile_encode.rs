@@ -159,21 +159,23 @@ struct TileJob<'v> {
     /// Record the symbol trace (needed to interleave frame-level filter syntax).
     record: bool,
     allow_intrabc: bool,
+    frame_ibc: Option<&'v std::sync::OnceLock<LossyIbcIndex>>,
     updating_cdf: bool,
     screen_content: bool,
     screen_frame: bool,
+    sparse_edges: bool,
 }
 
 impl TileJob<'_> {
     /// The one place a lossy tile's state is built and configured: the serial
     /// driver and every wavefront worker get an identical tile from here.
-    /// `ref_act` is the tile's mean activity when AQ is on (`None` = AQ off).
+    /// Workers reuse the prototype's initial AQ state, including both tile means.
     fn build_tile<'a>(
         &self,
         tsrc: &'a [Vec<u16>; 3],
         r: &TileRect,
         ibc_index: Option<&'a std::sync::OnceLock<LossyIbcIndex>>,
-        ref_act: Option<f32>,
+        initial_aq: Option<&AqCtx>,
     ) -> LossyTile<'a> {
         let (disp, vb) = (self.disp, self.vb);
         let mut tile = LossyTile::new(
@@ -202,6 +204,7 @@ impl TileJob<'_> {
         .with_mono_large(vb.mono_large || self.screen_frame || self.allow_intrabc);
         tile.cfg.mono_alpha = vb.mono_alpha && self.chroma == Chroma::Mono;
         tile.cfg.screen_frame = self.screen_frame;
+        tile.cfg.sparse_edges = self.sparse_edges;
         // Loop restoration is frame-relative: record this tile's frame-absolute luma
         // origin and the DISPLAYED frame luma size (the decoder's LR unit grid is
         // counted on FrameWidth/FrameHeight, not the 8-aligned coded size) so
@@ -214,18 +217,13 @@ impl TileJob<'_> {
             (tile.cfg.w / 4).min(disp.0.div_ceil(4).saturating_sub(r.x0 / 4)),
             (tile.cfg.h / 4).min(disp.1.div_ceil(4).saturating_sub(r.y0 / 4)),
         );
-        if let Some(ref_act) = ref_act {
+        if let Some(aq) = initial_aq {
+            tile.ctx.aq.clone_from(aq);
+        } else if self.aq {
+            let ref_act = tile_ref_activity(&tsrc[0], r.tw, r.tw, r.th, self.bd);
             tile.enable_aq(self.base_q_idx, ref_act, vb);
         }
         tile
-    }
-
-    /// The tile's mean activity, the zero-delta AQ reference: centering the
-    /// per-SB deltas on it keeps the average quantizer at `base_q_idx`
-    /// (zero-mean deltas => ~rate-neutral). `None` when AQ is off.
-    fn ref_activity(&self, tsrc: &[Vec<u16>; 3], r: &TileRect) -> Option<f32> {
-        self.aq
-            .then(|| tile_ref_activity(&tsrc[0], r.tw, r.tw, r.th, self.bd))
     }
 
     /// Whether decisions switch to the pilot-trained CDF snapshot. Only 4:4:4
@@ -243,29 +241,31 @@ impl LossyTile<'_> {
     /// the wavefront cells so both run exactly the same sequence.
     ///
     /// `aq_cell` is the SB's precomputed AQ state (`None` = AQ off);
-    /// `skip_cone` yields the all-zero statistics of the SBs finished before
-    /// this one and is only called when the adaptive skip price is on, priced
-    /// against `prior`. Returns this SB's own emitted all-zero counts.
+    /// `cones` is present only at speeds that adapt the skip price.
     fn code_sb(
         &mut self,
         sb_x: usize,
         sb_y: usize,
         aq_cell: Option<&AqCell>,
         prior: &Cdfs,
-        skip_cone: impl FnOnce() -> SkipStats,
-    ) -> SkipStats {
+        cones: Option<&SkipCones>,
+    ) {
         self.ctx.cdef_point_marked = false;
         if let Some(cell) = aq_cell {
             self.aq_begin_sb_cell(cell);
         }
-        if self.adaptive_skip_price_enabled() {
-            let cone = skip_cone();
-            self.set_skip_price(&cone, prior);
-        }
-        let skip_stats0 = self.ent.cdfs.skip_stats;
+        let (row, col) = (sb_y / 64, sb_x / 64);
+        let stats = cones.map(|grid| {
+            let counts = grid.before(row, col);
+            self.set_skip_price(&counts, prior);
+            (grid, counts, self.ent.cdfs.skip_stats)
+        });
         self.decode_sb(1, sb_x / 8, sb_y / 8, 8, true, false, None);
         self.clear_sb_rd_caches();
-        skip_stats_sub(&self.ent.cdfs.skip_stats, &skip_stats0)
+        if let Some((grid, mut counts, start)) = stats {
+            skip_stats_add(&mut counts, &skip_stats_sub(&self.ent.cdfs.skip_stats, &start));
+            grid.publish(row, col, counts);
+        }
     }
 }
 
@@ -305,7 +305,7 @@ fn encode_one_tile(
     // because Fast prices no IntraBC candidate at all on many frames and must
     // not pay the build.
     let ibc_cell: std::sync::OnceLock<LossyIbcIndex> = std::sync::OnceLock::new();
-    let ibc_index = job.allow_intrabc.then_some(&ibc_cell);
+    let ibc_index = job.allow_intrabc.then_some(job.frame_ibc.unwrap_or(&ibc_cell));
     if wf_threads <= 1 {
         return encode_tile_serial(job, tsrc, r, ibc_index);
     }
@@ -332,7 +332,7 @@ fn encode_tile_serial<'a>(
     r: &TileRect,
     ibc_index: Option<&'a std::sync::OnceLock<LossyIbcIndex>>,
 ) -> TileOut {
-    let mut tile = job.build_tile(tsrc, r, ibc_index, job.ref_activity(tsrc, r));
+    let mut tile = job.build_tile(tsrc, r, ibc_index, None);
     if job.record {
         tile.ent.enc.begin_trace();
     }
@@ -343,12 +343,12 @@ fn encode_tile_serial<'a>(
     // state. Empty when AQ is off.
     let aq_grid = tile.precompute_aq_grid();
     let sb_cols = r.tw.div_ceil(64);
-    let sb_count = sb_cols * r.th.div_ceil(64);
     let warm_decisions = job.warm_decisions();
     let warm_prefix = sb_cols.min(4);
     let initial_dec_cdfs = tile.model.dec_cdfs.clone();
     let mut warm_dec_cdfs: Option<std::sync::Arc<Cdfs>> = None;
-    let mut skip_prefix: Vec<SkipStats> = vec![[[[0u32; 2]; 13]; 5]; sb_count];
+    let cones = tile.adaptive_skip_price_enabled()
+        .then(|| SkipCones::new(r.th.div_ceil(64), sb_cols));
     let mut sb_i = 0usize;
     for sb_y in (0..r.th).step_by(64) {
         for sb_x in (0..r.tw).step_by(64) {
@@ -369,10 +369,7 @@ fn encode_tile_serial<'a>(
             // symbols owed by this superblock (`emit_lr_sb` is a no-op here).
             tile.ent.enc.trace_mark();
             tile.emit_lr_sb(sb_x, sb_y);
-            let own = tile.code_sb(sb_x, sb_y, aq_grid.get(sb_i), &initial_dec_cdfs, || {
-                skip_stats_cone(&skip_prefix, sb_row, sb_col, sb_cols)
-            });
-            skip_prefix_store(&mut skip_prefix, sb_row, sb_col, sb_cols, &own);
+            tile.code_sb(sb_x, sb_y, aq_grid.get(sb_i), &initial_dec_cdfs, cones.as_ref());
             if warm_decisions && sb_i + 1 == warm_prefix {
                 let band_tilt = tile.model.dec_cdfs.band_tilt;
                 let mut snapshot = tile.ent.cdfs.clone();

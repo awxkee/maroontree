@@ -76,37 +76,122 @@ pub(crate) fn reconstruct_chroma(
     h: usize,
     bd: i32,
 ) -> Vec<f32> {
+    let mut out = vec![0f32; w * h];
+    reconstruct_chroma_into(pred, lev, qstep, scan, w, h, bd, &mut out);
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn reconstruct_chroma_into(
+    pred: f32,
+    lev: &[f32],
+    qstep: i32,
+    scan: &[u16],
+    w: usize,
+    h: usize,
+    bd: i32,
+    out: &mut [f32],
+) {
+    let p = pred.fast_round() as i32;
+    reconstruct_scan_into(lev, qstep, scan, w, h, bd, 0, out, |_| p);
+}
+
+#[inline]
+fn dequant(level: f32, step: i64, txs: i32) -> i32 {
+    let li = level as i64;
+    let mag = (li.abs() * step) & 0xffffff;
+    let rounded = ((mag + 4) >> 3) >> txs;
+    if li < 0 {
+        -(rounded as i32)
+    } else {
+        rounded as i32
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reconstruct_scan_into(
+    lev: &[f32],
+    qstep: i32,
+    scan: &[u16],
+    w: usize,
+    h: usize,
+    bd: i32,
+    txtp: usize,
+    out: &mut [f32],
+    pred: impl Fn(usize) -> i32,
+) {
+    use crate::av2::{itx, qm};
+    let out = &mut out[..w * h];
+    let lev = crate::av2::helpers::active_levels(lev);
     let (cw, ch) = (w.min(32), h.min(32));
     let txs = dc_tx_scale(w, h);
     let tx = dc_tx_index(w, h);
-    let qm = crate::av2::qm::weights(cw, ch);
-    // Dequantize scan-ordered levels directly into dav2d's transposed coeff
-    // layout (`coeff[col*ch + row]`), skipping the intermediate grid + transpose.
-    let mut coeff_buf = [0i32; 1024];
-    let coeff = &mut coeff_buf[..cw * ch];
-    // Width-w scans: rc=row*cw+col; legacy stride-32: rc=col*32+row.
-    let wscan = scan.get(1).is_some_and(|&v| v as usize == cw);
-    let sh = (cw as u32).trailing_zeros();
-    let smask = cw - 1;
-    for (&l, &rc) in lev.iter().zip(scan.iter()) {
-        if l != 0.0 {
-            let rc = rc as usize;
-            let (row, col) = if wscan {
-                (rc >> sh, rc & smask)
-            } else {
-                (rc & 31, rc >> 5)
-            };
-            let li = l as i64;
-            let mag = (li.abs() * crate::av2::qm::step(qm, qstep, col * ch + row)) & 0xffffff;
-            let rounded = (mag + (1 << 2)) >> 3; // ROUND_POWER_OF_TWO(_, 3)
-            let dqmag = (rounded >> txs) as i32;
-            coeff[col * ch + row] = if li < 0 { -dqmag } else { dqmag };
+    // Check the first scan group before clearing or traversing a dense grid.
+    // Empty transforms are valid for every type. Only DCT_DCT has a constant
+    // DC basis. Negative zero is a zero level, just as in the scatter below.
+    let dc_only = txtp == 0
+        && lev.len() <= 16
+        && scan.first() == Some(&0)
+        && lev.iter().skip(1).all(|&l| l == 0.0);
+    if lev.is_empty() || dc_only {
+        let delta = if lev.is_empty() {
+            0
+        } else {
+            let step = qm::step(qm::weights(cw, ch), qstep, 0);
+            itx::dct_dc_residual(dequant(lev[0], step, txs), tx, bd)
+        };
+        let max = (1 << bd) - 1;
+        for (i, v) in out.iter_mut().enumerate() {
+            *v = (pred(i) + delta).clamp(0, max) as f32;
+        }
+        return;
+    }
+    let weights = qm::weights(cw, ch);
+    let n = cw * ch;
+    // Small probes need only a fraction of the maximum TX scratch.
+    let (mut small, mut medium, mut large);
+    let coeff: &mut [i32] = if n <= 64 {
+        small = [0; 64];
+        &mut small[..n]
+    } else if n <= 256 {
+        medium = [0; 256];
+        &mut medium[..n]
+    } else {
+        large = [0; 1024];
+        &mut large[..n]
+    };
+    // Width scans use row*cw + col. Legacy scans use col*32 + row.
+    // Both must land in the column-major layout consumed by the inverse.
+    #[inline(always)]
+    fn scatter(
+        coeff: &mut [i32],
+        lev: &[f32],
+        scan: &[u16],
+        weights: Option<&[u8]>,
+        qstep: i32,
+        txs: i32,
+        index: impl Fn(usize) -> usize,
+    ) {
+        for (&l, &rc) in lev.iter().zip(scan) {
+            if l != 0.0 {
+                let idx = index(rc as usize);
+                coeff[idx] = dequant(l, qm::step(weights, qstep, idx), txs);
+            }
         }
     }
-    let p = pred.fast_round() as i32;
-    let mut out = vec![0f32; w * h];
-    crate::av2::itx::inv_txfm_recon_f32(&mut out, coeff, 0, tx, bd, |_| p);
-    out
+    if scan.get(1).is_some_and(|&v| v as usize == cw) {
+        let sh = cw.trailing_zeros();
+        scatter(coeff, lev, scan, weights, qstep, txs, |rc| {
+            (rc & (cw - 1)) * ch + (rc >> sh)
+        });
+    } else if ch == 32 {
+        scatter(coeff, lev, scan, weights, qstep, txs, |rc| rc);
+    } else {
+        scatter(coeff, lev, scan, weights, qstep, txs, |rc| {
+            (rc >> 5) * ch + (rc & 31)
+        });
+    }
+    itx::inv_txfm_recon_ac_f32(out, coeff, txtp, tx, bd, pred);
 }
 
 pub(crate) fn reconstruct_chroma_pred(
@@ -151,33 +236,7 @@ pub(crate) fn reconstruct_chroma_pred_tx_into(
     txtp: usize,
     out: &mut [f32],
 ) {
-    // Per-pixel (motion-compensated) predictor variant of reconstruct_chroma.
-    // Handles w/h up to 64 (TX64 keeps only the top-left 32x32 coeffs).
-    let (cw, ch) = (w.min(32), h.min(32));
-    let txs = dc_tx_scale(w, h);
-    let tx = dc_tx_index(w, h);
-    let qm = crate::av2::qm::weights(cw, ch);
-    let mut coeff_buf = [0i32; 1024];
-    let coeff = &mut coeff_buf[..cw * ch];
-    let wscan = scan.get(1).is_some_and(|&v| v as usize == cw);
-    let sh = (cw as u32).trailing_zeros();
-    let smask = cw - 1;
-    for (&l, &rc) in lev.iter().zip(scan.iter()) {
-        if l != 0.0 {
-            let rc = rc as usize;
-            let (row, col) = if wscan {
-                (rc >> sh, rc & smask)
-            } else {
-                (rc & 31, rc >> 5)
-            };
-            let li = l as i64;
-            let mag = (li.abs() * crate::av2::qm::step(qm, qstep, col * ch + row)) & 0xffffff;
-            let rounded = (mag + (1 << 2)) >> 3;
-            let dqmag = (rounded >> txs) as i32;
-            coeff[col * ch + row] = if li < 0 { -dqmag } else { dqmag };
-        }
-    }
-    crate::av2::itx::inv_txfm_recon_f32(&mut out[..w * h], coeff, txtp, tx, bd, |i| pred[i]);
+    reconstruct_scan_into(lev, qstep, scan, w, h, bd, txtp, out, |i| pred[i]);
 }
 
 pub(crate) fn reconstruct_chroma_cfl(
@@ -458,7 +517,10 @@ pub(crate) fn reconstruct_luma(
     // so every uncoded (zero) coefficient position must be 0, not stack garbage.
     let mut coeff = [0i32; 1024];
     let qm = crate::av2::qm::weights(32, 32);
-    for (&l, &rc) in lev[..1024].iter().zip(scan[..1024].iter()) {
+    for (&l, &rc) in crate::av2::helpers::active_levels(&lev[..1024])
+        .iter()
+        .zip(&scan[..1024])
+    {
         if l != 0.0 {
             let (col, row) = (rc as usize >> 5, rc as usize & 31);
             let li = l as i64;
@@ -478,4 +540,56 @@ pub(crate) fn reconstruct_luma(
         |i| (pred[i] + 0.5) as i32,
     );
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::av2::{itx, qm};
+
+    #[test]
+    fn sparse_reconstruction_matches_full_grid() {
+        for (w, h) in [(4, 4), (8, 8), (16, 8), (16, 16), (32, 32), (64, 32)] {
+            let (cw, ch) = (w.min(32), h.min(32));
+            let n = cw * ch;
+            let pred: Vec<i32> = (0..w * h).map(|i| (i % 1024) as i32).collect();
+            let mut out = vec![0.0; w * h];
+            let mut expected = vec![0.0; w * h];
+            for level in [5, qm::QM_FLAT] {
+                let _scope = qm::QmScope::new(level, level);
+                let _chroma = qm::ChromaScope::new();
+                for width_scan in [false, true] {
+                    // Visit the same positions using each supported scan convention.
+                    let scan: Vec<u16> = (0..n)
+                        .map(|i| {
+                            let (x, y) = (i / ch, i % ch);
+                            (if width_scan { y * cw + x } else { x * 32 + y }) as u16
+                        })
+                        .collect();
+                    for active in [0, 1, 2, n] {
+                        let mut lev = vec![-0.0; n];
+                        let mut grid = vec![0; n];
+                        for i in 0..active {
+                            lev[i] = if i & 1 == 0 { -47.0 } else { 63.0 };
+                            let step = qm::step(qm::weights(cw, ch), 167, i);
+                            grid[i] = dequant(lev[i], step, dc_tx_scale(w, h));
+                        }
+                        itx::inv_txfm_recon_f32(
+                            &mut expected,
+                            &grid,
+                            0,
+                            dc_tx_index(w, h),
+                            10,
+                            |i| pred[i],
+                        );
+                        out.fill(f32::NAN);
+                        reconstruct_chroma_pred_tx_into(
+                            &pred, &lev, 167, &scan, w, h, 10, 0, &mut out,
+                        );
+                        assert_eq!(out, expected);
+                    }
+                }
+            }
+        }
+    }
 }

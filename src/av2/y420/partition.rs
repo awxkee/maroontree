@@ -2377,6 +2377,7 @@ impl Av2Encoder {
         // Stills run the RD partition probe at every q (avmdec-conformant at all
         // qidx, 2026-10-31). Video keeps the old qidx <= 38 limit: above it the
         // probe would replace the geometry walker that carries the inter-skip paths.
+        let mut whole_probe = None;
         let luma_partition = if full_interior
             && self.tune.chroma_split
             && (self.base_q_idx <= 38 || self.still_rd())
@@ -2392,7 +2393,7 @@ impl Av2Encoder {
             if let Some(p) = replayed.or(forced_part) {
                 p
             } else {
-                let p = choose_luma_64x64_partition(
+                let (p, cached) = leaf::choose_luma_64x64_partition_cached(
                     recy,
                     &LumaSource {
                         plane: yp,
@@ -2454,7 +2455,15 @@ impl Av2Encoder {
                             full: false,
                         },
                     ),
+                    // ExtraSlow can replace the probed tree in subsequent RD trials.
+                    self.still_rd()
+                        && !has_last
+                        && !has_second
+                        && !enc.inter_tile
+                        && !matches!(self.speed, Speed::ExtraSlow)
+                        && rdoq_lambda.to_bits() == self.tune.rdoq_lambda.to_bits(),
                 );
+                whole_probe = cached;
                 // ExtraSlow SB partition trial: encode the SB for real under partitions
                 // around the probe's pick (the probe's own pick survives ~half the
                 // time) and keep the cheapest D + lambda * bits. -1.35 SS2 tuning /
@@ -4701,6 +4710,9 @@ impl Av2Encoder {
                                     d.mode_idx,
                                     d.angle_delta,
                                 )
+                            } else if let Some(probe) = whole_probe.take() {
+                                let (tus, mode_idx, adelta, _) = probe.apply(recy, pw, sb_y, sb_x);
+                                (tus, mode_idx, adelta)
                             } else {
                                 let (tus, mode_idx, adelta, _) = encode_luma_sb(
                                     recy,

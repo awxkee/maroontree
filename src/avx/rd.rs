@@ -120,6 +120,38 @@ fn load_u16x4_as_i32(src: &[u16; 4]) -> __m128i {
     unsafe { _mm_cvtepu16_epi32(_mm_loadl_epi64(src.as_ptr().cast::<__m128i>())) }
 }
 
+/// Accumulate both moments in one pass. A 12-bit block can overflow an
+/// i32 sum of squares even though each individual difference fits in i32.
+#[target_feature(enable = "avx2")]
+pub(crate) fn residual_moments_avx2(
+    src: &[u16],
+    src_stride: usize,
+    pred: &[i32],
+    pred_stride: usize,
+    w: usize,
+    h: usize,
+) -> (i64, i64) {
+    debug_assert!(w.is_multiple_of(4));
+    let mut sum = _mm256_setzero_si256();
+    let mut squares = _mm256_setzero_si256();
+    for y in 0..h {
+        let (samples, st) = src[y * src_stride..][..w].as_chunks::<8>();
+        let (predictions, pt) = pred[y * pred_stride..][..w].as_chunks::<8>();
+        for (s, p) in samples.iter().zip(predictions) {
+            let d = _mm256_sub_epi32(load_u16x8_as_i32(s), load_i32x8(p));
+            sum = _mm256_add_epi64(sum, _mm256_cvtepi32_epi64(_mm256_castsi256_si128(d)));
+            sum = _mm256_add_epi64(sum, _mm256_cvtepi32_epi64(_mm256_extracti128_si256::<1>(d)));
+            squares = _mm256_add_epi64(squares, square_i32x8_to_i64(d));
+        }
+        if let (Some(s), Some(p)) = (st.first_chunk(), pt.first_chunk()) {
+            let d = _mm_sub_epi32(load_u16x4_as_i32(s), load_i32x4(p));
+            sum = _mm256_add_epi64(sum, _mm256_cvtepi32_epi64(d));
+            squares = _mm256_add_epi64(squares, widen_i64x2_to_i64x4(square_i32x4_to_i64(d)));
+        }
+    }
+    (reduce_i64x4(sum), reduce_i64x4(squares))
+}
+
 #[target_feature(enable = "avx2")]
 pub(crate) fn sum_i32_avx2(values: &[i32]) -> i32 {
     let (chunks, tail) = values.as_chunks::<8>();
@@ -164,6 +196,7 @@ pub(crate) fn sum_u16_strided_avx2(values: &[u16], stride: usize, len: usize) ->
             .sum::<i32>()
 }
 
+#[inline]
 #[target_feature(enable = "avx2")]
 pub(crate) fn all_zero_i32_avx2(values: &[i32]) -> bool {
     let (chunks, tail) = values.as_chunks::<8>();
@@ -757,17 +790,88 @@ pub(crate) fn satd_sad_proxy_avx2(
     (sad as u64) + ((satd as u64) >> 2)
 }
 
+#[target_feature(enable = "avx2,fma")]
+pub(crate) fn weighted_sse_avx2(err: &[i32], w: usize, h: usize) -> f32 {
+    debug_assert!(err.len() >= w * h);
+    weighted_sse_tiles_avx2(
+        w,
+        h,
+        |y, x| load_i32x8(err[y * w + x..].first_chunk().unwrap()),
+        |y, x| load_i32x4(err[y * w + x..].first_chunk().unwrap()),
+    )
+}
+
+/// Reconstruct and clamp directly at the input of the weighted DCT. Keep
+/// the same tile order and reduction as the packed-error path.
+#[target_feature(enable = "avx2,fma")]
+pub(crate) fn weighted_recon_avx2<const DC: bool>(
+    src: crate::rd_sse::SrcBlock<'_>,
+    pred: &[i32],
+    resid: &[i32],
+    dc: i32,
+    maxv: i32,
+) -> f32 {
+    let (w, h) = (src.w(), src.h());
+    let (stride, data) = (src.stride(), src.data());
+    assert!(w.is_multiple_of(4) && h.is_multiple_of(4));
+    let len = w.checked_mul(h).unwrap();
+    assert!(resid.len() >= len && (DC || pred.len() >= len));
+    let last = h.saturating_sub(1).checked_mul(stride).unwrap();
+    assert!(last.checked_add(w).unwrap() <= data.len());
+    // SAFETY: the tile loops call each loader only with y < h and
+    // x + its lane count <= w. All three planes are bounded above.
+    weighted_sse_tiles_avx2(
+        w,
+        h,
+        |y, x| unsafe {
+            let i = y * w + x;
+            let p = if DC {
+                _mm256_set1_epi32(dc)
+            } else {
+                _mm256_loadu_si256(pred.as_ptr().add(i).cast())
+            };
+            let e = _mm256_loadu_si256(resid.as_ptr().add(i).cast());
+            let r = _mm256_max_epi32(_mm256_setzero_si256(), _mm256_add_epi32(p, e));
+            let sample = _mm_loadu_si128(data.as_ptr().add(y * stride + x).cast());
+            _mm256_sub_epi32(
+                _mm256_cvtepu16_epi32(sample),
+                _mm256_min_epi32(r, _mm256_set1_epi32(maxv)),
+            )
+        },
+        |y, x| unsafe {
+            let i = y * w + x;
+            let p = if DC {
+                _mm_set1_epi32(dc)
+            } else {
+                _mm_loadu_si128(pred.as_ptr().add(i).cast())
+            };
+            let e = _mm_loadu_si128(resid.as_ptr().add(i).cast());
+            let r = _mm_max_epi32(_mm_setzero_si128(), _mm_add_epi32(p, e));
+            let sample = _mm_loadl_epi64(data.as_ptr().add(y * stride + x).cast());
+            _mm_sub_epi32(
+                _mm_cvtepu16_epi32(sample),
+                _mm_min_epi32(r, _mm_set1_epi32(maxv)),
+            )
+        },
+    )
+}
+
 /// AVX2 `rd_sse::weighted_sse_scalar`: each 128-bit half carries one 4x4 tile
 /// (two tiles side by side), its four lanes four columns through the column
 /// DCT; an in-half lane broadcast then runs the row DCT, leaving coefficient
 /// (k, l) in lane l of row accumulator k. A lone 4-wide tile column uses the
 /// same steps on 128-bit vectors. Fused multiply-adds, so the sum differs from
 /// the scalar kernel in the last bits.
+#[inline]
 #[target_feature(enable = "avx2,fma")]
-pub(crate) fn weighted_sse_avx2(err: &[i32], w: usize, h: usize) -> f32 {
+fn weighted_sse_tiles_avx2(
+    w: usize,
+    h: usize,
+    load8: impl Fn(usize, usize) -> __m256i,
+    load4: impl Fn(usize, usize) -> __m128i,
+) -> f32 {
     use crate::rd_sse::{WSSE_DCT4 as D, WSSE_WEIGHTS};
     debug_assert!(w.is_multiple_of(4) && h.is_multiple_of(4));
-    debug_assert!(err.len() >= w * h);
     unsafe {
         let column = |j: usize| -> [f32; 4] { std::array::from_fn(|l| D[l][j]) };
         let basis: [__m256; 4] = std::array::from_fn(|j| {
@@ -782,10 +886,8 @@ pub(crate) fn weighted_sse_avx2(err: &[i32], w: usize, h: usize) -> f32 {
         let pairs = w / 8 * 8;
         for r0 in (0..h).step_by(4) {
             for c0 in (0..pairs).step_by(8) {
-                let rows: [__m256; 4] = std::array::from_fn(|i| {
-                    let p = err[(r0 + i) * w + c0..][..8].as_ptr();
-                    _mm256_cvtepi32_ps(_mm256_loadu_si256(p.cast()))
-                });
+                let rows: [__m256; 4] =
+                    std::array::from_fn(|i| _mm256_cvtepi32_ps(load8(r0 + i, c0)));
                 for (k, acc) in total.iter_mut().enumerate() {
                     let mut t = _mm256_mul_ps(rows[0], _mm256_set1_ps(D[k][0]));
                     t = _mm256_fmadd_ps(rows[1], _mm256_set1_ps(D[k][1]), t);
@@ -825,10 +927,7 @@ pub(crate) fn weighted_sse_avx2(err: &[i32], w: usize, h: usize) -> f32 {
         if pairs < w {
             let c0 = pairs;
             for r0 in (0..h).step_by(4) {
-                let rows: [__m128; 4] = std::array::from_fn(|i| {
-                    let p = err[(r0 + i) * w + c0..][..4].as_ptr();
-                    _mm_cvtepi32_ps(_mm_loadu_si128(p.cast()))
-                });
+                let rows: [__m128; 4] = std::array::from_fn(|i| _mm_cvtepi32_ps(load4(r0 + i, c0)));
                 for k in 0..4 {
                     let mut t = _mm_mul_ps(rows[0], _mm_set1_ps(D[k][0]));
                     t = _mm_fmadd_ps(rows[1], _mm_set1_ps(D[k][1]), t);

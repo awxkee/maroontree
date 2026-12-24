@@ -88,12 +88,12 @@ fn wavefront_capture(
     let sb_cols = r.tw.div_ceil(64);
     let warm_decisions = job.warm_decisions();
     let warm_prefix = if warm_decisions { sb_cols.min(4) } else { 0 };
-    // `mk_tile` runs once per worker.  Computing this inside it made every
-    // worker rescan the complete source tile when AQ/variance boost was on.
-    // The reference activity is immutable and identical for all workers.
-    let ref_act = job.ref_activity(tsrc, r);
+    // Compute tile-wide activity and variance references only once. The
+    // prototype supplies the output buffers and needs no entropy sink.
+    let mut proto = job.build_tile(tsrc, r, ibc_index, None);
+    let initial_aq = proto.ctx.aq.clone();
     let mk_tile = || {
-        let mut t = job.build_tile(tsrc, r, ibc_index, ref_act);
+        let mut t = job.build_tile(tsrc, r, ibc_index, Some(&initial_aq));
         // Decisions run normally, but their final syntax is captured directly
         // as semantic entropy tokens. There is no winner/coeff replay record.
         let slots = t.ent.cdfs.semantic_slots();
@@ -105,26 +105,15 @@ fn wavefront_capture(
         t.ent.enc.sink = true;
         t
     };
-    // Prototype: geometry, frame-initial ctx array contents, and the AQ grid
-    // (identical to the serial pass's — bit-exact by `aq_grid_matches_serial`).
-    let proto = mk_tile();
     let initial_dec_cdfs = proto.model.dec_cdfs.clone();
-    let warm_dec_cdfs = std::sync::Mutex::new((*initial_dec_cdfs).clone());
+    let warm_dec_cdfs = std::sync::Mutex::new(warm_decisions.then(|| (*initial_dec_cdfs).clone()));
     let published_dec_cdfs = std::sync::OnceLock::<std::sync::Arc<Cdfs>>::new();
-    // Per-SB prefix sums (along each row) of emitted all-zero counts, for the
-    // adaptive skip price. A cell writes its own slot once; readers only touch
-    // slots of cells the wavefront has already finished.
-    let skip_prefix = std::sync::Mutex::new(vec![[[[0u32; 2]; 13]; 5]; sb_rows * sb_cols]);
+    let cones = proto.adaptive_skip_price_enabled().then(|| SkipCones::new(sb_rows, sb_cols));
     let aq_grid = proto.precompute_aq_grid();
-    // Unfinished regions of the shared planes must hold exactly what a serial
-    // tile's uncoded regions hold (the `recon_src_init` estimate, or zeros),
-    // or wavefront decisions diverge from -t1.
-    let est_init: std::sync::Arc<[Vec<u16>; 3]> = std::sync::Arc::new(proto.ctx.recon.clone());
-    let mut done = [
-        proto.ctx.recon[0].clone(),
-        proto.ctx.recon[1].clone(),
-        proto.ctx.recon[2].clone(),
-    ];
+    // Uncoded regions are zero unless source estimates are enabled. Only
+    // that tuning mode needs an immutable copy to reset worker scratch.
+    let mut done = std::mem::take(&mut proto.ctx.recon);
+    let est_init = crate::tuning::get().recon_src_init.then(|| done.clone());
     let stride4 = r.tw / 4;
     let stride8 = r.tw.div_ceil(8);
     let BlockMaps {
@@ -137,7 +126,7 @@ fn wavefront_capture(
         mut pblk4h,
         mut pblk4v,
         mut pblk4t,
-    } = BlockMaps::new(r.tw, r.th);
+    } = std::mem::take(&mut proto.ctx.maps);
     // Ctx handoff arrays, frame-initial (clones of a fresh tile's arrays).
     let mut h_arrs: Vec<Vec<u8>> = vec![
         proto.ctx.a_coef[0].clone(),
@@ -284,8 +273,13 @@ fn wavefront_capture(
                 // top and left halos are overwritten from `done` below; zeroing
                 // them as part of the previous cell's teardown was redundant.
                 for row2 in by..(by + bh).min(ph) {
-                    t.ctx.recon[p][row2 * pw + bx..row2 * pw + x1]
-                        .copy_from_slice(&est_init[p][row2 * pw + bx..row2 * pw + x1]);
+                    let range = row2 * pw + bx..row2 * pw + x1;
+                    let dst = &mut t.ctx.recon[p][range.clone()];
+                    if let Some(init) = &est_init {
+                        dst.copy_from_slice(&init[p][range]);
+                    } else {
+                        dst.fill(0);
+                    }
                 }
                 // SAFETY: halo regions belong to earlier diagonals (finished,
                 // not being written); regions are in-plane.
@@ -438,22 +432,12 @@ fn wavefront_capture(
             }
             // --- per-cell resets ---
             t.ent.enc.begin_semantic_sink();
-            let own = t.code_sb(
+            t.code_sb(
                 sb_x,
                 sb_y,
                 aq_grid.get(row * sb_cols + col),
                 &initial_dec_cdfs,
-                || {
-                    let pf = skip_prefix.lock().expect("skip prefix poisoned");
-                    skip_stats_cone(&pf, row, col, sb_cols)
-                },
-            );
-            skip_prefix_store(
-                &mut skip_prefix.lock().expect("skip prefix poisoned"),
-                row,
-                col,
-                sb_cols,
-                &own,
+                cones.as_ref(),
             );
             // --- write-out: copy each own recon block directly into the
             // finished planes, without a transient contiguous SB scratch ---
@@ -588,10 +572,10 @@ fn wavefront_capture(
                 let mut model = warm_dec_cdfs.lock().expect("decision CDF warmup poisoned");
                 let mut sink = OdEcEncoder::new();
                 sink.sink = true;
-                let mut slots = model.semantic_slots();
+                let mut slots = model.as_mut().expect("missing pilot CDF").semantic_slots();
                 sink.replay_semantic(&cell.tokens, &mut slots);
                 if col + 1 == warm_prefix {
-                    let _ = published_dec_cdfs.set(std::sync::Arc::new(model.clone()));
+                    let _ = published_dec_cdfs.set(std::sync::Arc::new(model.take().expect("missing pilot CDF")));
                 }
             }
             tx.send((row * sb_cols + col, cell))

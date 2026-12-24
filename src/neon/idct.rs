@@ -27,7 +27,7 @@
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 #![allow(clippy::needless_range_loop)]
-use crate::idct::IdctDequant;
+use crate::idct::{IdctDequant, constant_idct};
 use std::arch::aarch64::*;
 use std::mem::MaybeUninit;
 
@@ -2308,8 +2308,21 @@ pub(crate) fn iadst_dequant_16x16_neon(levels: &[i32; 256], dequant: &IdctDequan
     inv16x16_mixed_dequant_neon::<true, true>(levels, dequant)
 }
 
+// A square DCT with no AC terms reconstructs a constant. Check the
+// low frequencies first to avoid scanning dense blocks.
+#[inline]
+fn only_dc<const N: usize>(levels: &[i32; N], w: usize) -> bool {
+    (levels[1] | levels[w]) == 0
+        && levels[1..]
+            .chunks(32)
+            .all(|chunk| chunk.iter().fold(0, |acc, &v| acc | v) == 0)
+}
+
 #[target_feature(enable = "neon")]
 pub(crate) fn idct_dequant_8x8_neon(levels: &[i32; 64], dequant: &IdctDequant) -> [i32; 64] {
+    if only_dc(levels, 8) {
+        return constant_idct(levels[0], dequant);
+    }
     if can_use_s16_inverse(dequant) {
         return inverse_dct_s16::<64, 8, 8, false, false, 1>(levels, dequant);
     }
@@ -2348,6 +2361,9 @@ pub(crate) fn idct_dequant_8x8_neon(levels: &[i32; 64], dequant: &IdctDequant) -
 
 #[target_feature(enable = "neon")]
 pub(crate) fn idct_dequant_16x16_neon(levels: &[i32; 256], dequant: &IdctDequant) -> [i32; 256] {
+    if only_dc(levels, 16) {
+        return constant_idct(levels[0], dequant);
+    }
     if can_use_s16_inverse(dequant) {
         return inverse_dct_s16::<256, 16, 16, false, false, 2>(levels, dequant);
     }
@@ -2356,6 +2372,9 @@ pub(crate) fn idct_dequant_16x16_neon(levels: &[i32; 256], dequant: &IdctDequant
 
 #[target_feature(enable = "neon")]
 pub(crate) fn idct_dequant_32x32_neon(levels: &[i32; 1024], dequant: &IdctDequant) -> [i32; 1024] {
+    if only_dc(levels, 32) {
+        return constant_idct(levels[0], dequant);
+    }
     // At bd == 8 every intermediate clamp in this transform is exactly the int16
     // range, so the whole thing runs in int16 with saturating arithmetic.
     if can_use_s16_inverse(dequant) {

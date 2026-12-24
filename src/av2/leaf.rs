@@ -192,34 +192,78 @@ pub(crate) fn screen_directional(
     keep: usize,
     deltas: bool,
     refine: usize,
-    mut satd: impl FnMut(usize, i32) -> u64,
+    satd: impl FnMut(usize, i32) -> u64,
 ) -> Vec<(usize, i32)> {
-    let mut ranked: Vec<(u64, (usize, i32))> = Vec::with_capacity(8 + 6 * refine);
-    ranked.extend((5..=12usize).map(|m| (satd(m, 0), (m, 0))));
-    ranked.sort_by_key(|&(s, _)| s);
-    if deltas {
-        let roots: Vec<usize> = ranked.iter().take(refine).map(|&(_, (m, _))| m).collect();
-        for m in roots {
-            for d in [-1, 1, -2, 2, -3, 3] {
-                ranked.push((satd(m, d), (m, d)));
-            }
-        }
-        ranked.sort_by_key(|&(s, _)| s);
-    }
-    ranked.into_iter().take(keep).map(|(_, md)| md).collect()
+    ranked_directions(keep, deltas, refine, satd)
+        .into_iter()
+        .map(|(_, md)| md)
+        .collect()
 }
 
-thread_local! {
-    /// The directional picks of the last 8x8 `probe_square_luma` call (its caller
-    /// files them into the partition decision).
-    static PROBE_DIR8_LAST: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+/// Preserve the SATDs for callers that merge these finalists with other modes.
+fn ranked_directions(
+    keep: usize,
+    deltas: bool,
+    refine: usize,
+    satd: impl FnMut(usize, i32) -> u64,
+) -> Vec<(u64, (usize, i32))> {
+    let mut ranked = Vec::with_capacity(keep);
+    rank_directions_into(keep, deltas, refine, satd, &mut ranked);
+    ranked
+}
+
+fn rank_directions_into(
+    keep: usize,
+    deltas: bool,
+    refine: usize,
+    mut satd: impl FnMut(usize, i32) -> u64,
+    ranked: &mut Vec<(u64, (usize, i32))>,
+) {
+    let mut roots = std::array::from_fn::<_, 8, _>(|i| (satd(5 + i, 0), (5 + i, 0)));
+    roots.sort_by_key(|&(s, _)| s);
+    ranked.clear();
+    ranked.extend_from_slice(&roots[..keep.min(8)]);
+    if deltas {
+        for &(_, (m, _)) in roots.iter().take(refine) {
+            for d in [-1, 1, -2, 2, -3, 3] {
+                let score = satd(m, d);
+                // Equal scores stay in original visit order, just as in a stable sort.
+                let i = ranked.partition_point(|&(s, _)| s <= score);
+                if i < keep {
+                    if ranked.len() == keep {
+                        ranked.pop();
+                    }
+                    ranked.insert(i, (score, (m, d)));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn directional_shortlist_preserves_stable_ties() {
+    for modulus in [1, 2, 5, 31] {
+        let score = |m: usize, d: i32| ((m as i32 * 7 + d * 5).rem_euclid(modulus)) as u64;
+        for refine in [0, 2, 8] {
+            let mut full: Vec<_> = (5..=12).map(|m| (score(m, 0), (m, 0))).collect();
+            full.sort_by_key(|e| e.0);
+            for k in 0..refine {
+                let (_, (m, _)) = full[k];
+                for d in [-1, 1, -2, 2, -3, 3] {
+                    full.push((score(m, d), (m, d)));
+                }
+            }
+            full.sort_by_key(|e| e.0);
+            assert_eq!(ranked_directions(3, true, refine, score), full[..3]);
+        }
+    }
 }
 
 /// Pack up to three (mode 5..=12, delta -3..=3) picks: count in bits 0-1, then 6
 /// bits per pick. 0 = nothing screened.
-fn dir8_pack(picks: &[(usize, i32)]) -> u32 {
+fn dir8_pack(picks: &[(u64, (usize, i32))]) -> u32 {
     let mut v = picks.len().min(3) as u32;
-    for (i, &(m, d)) in picks.iter().take(3).enumerate() {
+    for (i, &(_, (m, d))) in picks.iter().take(3).enumerate() {
         v |= ((((m - 5) as u32) << 3) | (d + 3) as u32) << (2 + 6 * i);
     }
     v | 1 << 31
@@ -324,12 +368,13 @@ pub(super) fn predict_luma_square_into(
     predict_luma_square_cached(recy, b, coded, lm, neutral, bit_depth, &mut refs, out);
 }
 
-/// The reference edges of one square block, per (top-right, bottom-left) need,
-/// built on first use: a block's candidate modes share them while its
-/// neighbourhood is unchanged.
+/// A single reference ring serves every mode of a square block. Extensions
+/// only change samples beyond the block. SMOOTH reads both, SMOOTH_V and
+/// zone 3 only bottom-left, SMOOTH_H and zone 1 only top-right. PAETH and
+/// zone 2 use only the unextended edges and the common corner.
 #[derive(Default)]
 pub(super) struct SquareRefCache {
-    refs: [Option<SquareRefs>; 4],
+    refs: Option<SquareRefs>,
 }
 
 type SquareRefs = (
@@ -339,6 +384,34 @@ type SquareRefs = (
     usize,
     usize,
 );
+
+fn square_refs(recy: &[f32], b: &SquareLumaBlock, coded: &[u8; 256], neutral: f32) -> SquareRefs {
+    let n = b.size;
+    let have_top = b.y > 0;
+    let have_left = b.x > 0;
+    let mi_col_end = (((b.frame_width + 7) & !7) >> 2) as i64;
+    let mi_row_end = (((b.frame_height + 7) & !7) >> 2) as i64;
+    let (tr_px, bl_px) = square_edge_px(b, coded, true, true);
+    let avail_above = ((mi_col_end << 2) as usize).saturating_sub(b.x).clamp(1, n);
+    let avail_left = ((mi_row_end << 2) as usize).saturating_sub(b.y).clamp(1, n);
+    let (ab, lf, corner) = intrapred::build_refs(
+        recy,
+        &intrapred::IntraRefSpec {
+            stride: b.stride,
+            y: b.y,
+            x: b.x,
+            block_size: n,
+            have_above: have_top,
+            have_left,
+            top_right: tr_px,
+            bottom_left: bl_px,
+            neutral,
+            available_above: avail_above,
+            available_left: avail_left,
+        },
+    );
+    (ab, lf, corner, tr_px, bl_px)
+}
 
 /// [`predict_luma_square_into`] reusing `refs` (only valid for one block and an
 /// unchanged `recy` / `coded`).
@@ -355,43 +428,12 @@ pub(super) fn predict_luma_square_cached(
 ) {
     let mode = lm.mode;
     debug_assert!((1..=12).contains(&mode));
-    let p_angle = if mode >= 5 {
-        dir_of(mode).angle() + 3 * lm.angle_delta
-    } else {
-        0
-    };
     let n = b.size;
-    let mi_col_end = (((b.frame_width + 7) & !7) >> 2) as i64;
-    let mi_row_end = (((b.frame_height + 7) & !7) >> 2) as i64;
     let have_top = b.y > 0;
     let have_left = b.x > 0;
-    // SMOOTH needs both, SMOOTH_V bottom-left, SMOOTH_H top-right, PAETH neither;
-    // directional by angle (avm: p_angle < 90 / > 180, IBP off).
-    let need_tr = matches!(mode, 1 | 3) || (mode >= 5 && p_angle < 90);
-    let need_bl = matches!(mode, 1 | 2) || (mode >= 5 && p_angle > 180);
-    let (ab, lf, corner, tr_px, bl_px) = refs.refs[need_tr as usize * 2 + need_bl as usize]
-        .get_or_insert_with(|| {
-            let (tr_px, bl_px) = square_edge_px(b, coded, need_tr, need_bl);
-            let avail_above = ((mi_col_end << 2) as usize).saturating_sub(b.x).clamp(1, n);
-            let avail_left = ((mi_row_end << 2) as usize).saturating_sub(b.y).clamp(1, n);
-            let (ab, lf, corner) = intrapred::build_refs(
-                recy,
-                &intrapred::IntraRefSpec {
-                    stride: b.stride,
-                    y: b.y,
-                    x: b.x,
-                    block_size: n,
-                    have_above: have_top,
-                    have_left,
-                    top_right: tr_px,
-                    bottom_left: bl_px,
-                    neutral,
-                    available_above: avail_above,
-                    available_left: avail_left,
-                },
-            );
-            (ab, lf, corner, tr_px, bl_px)
-        });
+    let (ab, lf, corner, tr_px, bl_px) = refs
+        .refs
+        .get_or_insert_with(|| square_refs(recy, b, coded, neutral));
     let (ab, lf): (&[i32], &[i32]) = (&ab[..], &lf[..]);
     let (corner, tr_px, bl_px) = (*corner, *tr_px, *bl_px);
     match mode {
@@ -508,13 +550,6 @@ pub(super) struct LumaLeafPredictSpec {
 
 /// Build the prediction block for luma candidate `m` (0=DC, 1=SMOOTH, 4=PAETH)
 /// at TX index `i` (raster within the 64x64 SB) and pixel origin `(y0,x0)`.
-pub(super) fn predict_luma(recy: &[f32], spec: &LumaPredictSpec) -> Vec<f32> {
-    let mut out = vec![0f32; 1024];
-    predict_luma_into(recy, spec, &mut out);
-    out
-}
-
-/// [`predict_luma`] into `out[..1024]`.
 pub(super) fn predict_luma_into(recy: &[f32], spec: &LumaPredictSpec, out: &mut [f32]) {
     let &LumaPredictSpec {
         stride: pw,
@@ -624,7 +659,7 @@ pub(crate) fn luma_palette(
     h: usize,
     quant: &LumaQuantSpec<'_>,
 ) -> Option<palette::Palette> {
-    if !palette::enabled() || y + h > frame.1 || x + w > frame.0 {
+    if w.max(h) < 16 || !palette::enabled() || y + h > frame.1 || x + w > frame.0 {
         return None;
     }
     let mut src = [0f32; 64 * 64];
@@ -664,6 +699,45 @@ fn project_luma_rdoq(
     }
 }
 
+/// Keep the dense winner until the caller actually needs sparse coefficients.
+struct LumaSbResult {
+    levels: [Vec<f32>; 4],
+    mode: usize,
+    delta: i8,
+    bits: f32,
+}
+
+impl LumaSbResult {
+    fn into_coeffs(self) -> ([Vec<Coeff>; 4], usize, i8, f32) {
+        (
+            self.levels.each_ref().map(|lev| levels_to_coeffs(lev)),
+            self.mode,
+            self.delta,
+            self.bits,
+        )
+    }
+}
+
+/// Whole-block winner of a partition probe with matching coding parameters.
+/// The caller must use the same neighbourhood, quantizer and mode search.
+pub(super) struct CachedLumaSb {
+    result: LumaSbResult,
+    recon: Vec<f32>,
+}
+
+impl CachedLumaSb {
+    pub(super) fn apply(
+        self,
+        recy: &mut [f32],
+        stride: usize,
+        y: usize,
+        x: usize,
+    ) -> ([Vec<Coeff>; 4], usize, i8, f32) {
+        put_block(recy, stride, y, x, 64, &self.recon);
+        self.result.into_coeffs()
+    }
+}
+
 pub(super) fn encode_luma_sb(
     recy: &mut [f32],
     source: &LumaSource<'_>,
@@ -671,6 +745,17 @@ pub(super) fn encode_luma_sb(
     quant: &LumaQuantSpec<'_>,
     search: &LumaSbSearch,
 ) -> ([Vec<Coeff>; 4], usize, i8, f32) {
+    search_luma_sb(recy, source, block, quant, search, true).into_coeffs()
+}
+
+fn search_luma_sb(
+    recy: &mut [f32],
+    source: &LumaSource<'_>,
+    block: &LumaFrameBlock,
+    quant: &LumaQuantSpec<'_>,
+    search: &LumaSbSearch,
+    keep_levels: bool,
+) -> LumaSbResult {
     let &LumaSource {
         plane: yp,
         stride: pw,
@@ -701,7 +786,8 @@ pub(super) fn encode_luma_sb(
     let mut best_cost = f32::INFINITY;
     let mut best_mode = 0usize;
     let mut best_delta = 0i32;
-    let mut best_tus: [Vec<Coeff>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    let mut best_levels: [Vec<f32>; 4] = Default::default();
+    let mut trial_levels: [Vec<f32>; 4] = Default::default();
     let mut best_region = [0f32; 64 * 64];
     // Fast reduces the intra candidate set; non-Full tiers rank candidates with a
     // cheap coeff cost (RDOQ disabled) and re-RDOQ the winner only.
@@ -716,85 +802,108 @@ pub(super) fn encode_luma_sb(
     } else {
         &[0usize, 1, 2, 3, 4]
     };
-    // Directional modes trial all angle deltas (Δ = -3..=3, ×3°) only on the
-    // Slow tier; faster tiers use the nominal angle (Δ=0) to avoid 7× the
-    // directional RD candidates. Non-directional modes are always Δ=0.
+    // Nominal angles come first within each mode. Only directional modes
+    // can refine the angle in three-degree increments.
     let dir_deltas: &[i32] = if speed.try_angle_deltas() {
         &[0, -1, 1, -2, 2, -3, 3]
     } else {
         &[0]
     };
 
-    let mut cands: Vec<(usize, i32)> = Vec::new();
-    for &m in base_modes {
-        if m >= 5 {
-            for &d in dir_deltas {
-                cands.push((m, d));
-            }
-        } else {
-            cands.push((m, 0));
-        }
-    }
+    let recode = !(speed.per_candidate_rdoq() || rdoq_lambda <= 0.0);
     let search_lambda = if speed.per_candidate_rdoq() {
         rdoq_lambda
     } else {
         0.0
     };
-    // Residual scratch reused across every (mode, angle) candidate of this SB,
-    // instead of allocating a fresh 1024-element buffer per candidate.
-    let resid_buf = std::cell::RefCell::new(vec![0f32; 1024]);
-    // Encode one (mode, angle_delta) into `recy`, returning its TU coeffs, coded-bit
-    // cost, and reconstruction SSE (for a proper rate-distortion mode decision).
-    // Screen content: the palette (DC_PRED + map) is one more full-RD candidate.
+    let mode_lambda = luma_mode_lambda(rdoq_lambda, qstep, pixel_lambda);
     let pal = luma_palette(source, (width, height), sb_y, sb_x, 64, 64, quant)
         .map(|p| (p.pred(), p.bits));
-    let encode_mode =
-        |recy: &mut [f32], m: usize, adelta: i32, lambda: f32| -> ([Vec<Coeff>; 4], f32, f32) {
-            let mut resid = resid_buf.borrow_mut();
-            let mut cost = 0f32;
-            let mut sse = 0f32;
-            let mut tus: [Vec<Coeff>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
-            for (i, &(ty, tx)) in POS.iter().enumerate() {
-                let (y0, x0) = (sb_y + ty, sb_x + tx);
-                let pblk = if m == palette::PAL_MODE {
-                    let pp = &pal.as_ref().expect("palette candidate").0;
-                    rect_rows(pp, 64, ty, tx, 32, 32)
-                        .flatten()
-                        .copied()
-                        .collect()
-                } else {
-                    predict_luma(
-                        recy,
-                        &LumaPredictSpec {
-                            stride: pw,
-                            frame_width: width,
-                            frame_height: height,
-                            tx_index: i,
-                            y: y0,
-                            x: x0,
-                            mode: m,
-                            angle_delta: adelta,
-                            neutral,
-                        },
-                    )
-                };
-                fill_scaled_residual(&mut resid, yp, pw, y0, x0, &pblk, 32, 32, resid_scale);
-                let lev = if lambda > 0.0 {
-                    // Trellis RDOQ: pick coefficient levels by real rate-distortion
-                    // (rate = true coded bits), then RD-trim the EOB.
-                    let (l, c) =
-                        luma.project_scan_rdoq(&resid[..], &crate::av2::tables::SCAN, |prm, l| {
-                            coder::rdoq_luma(prm, l, qc, scan, 1024, lambda)
-                        });
-                    cost += c;
-                    l
-                } else {
-                    let l = luma.project(&resid[..], 0.0);
-                    cost += coeff_rate_f32(&l) as f32;
-                    l
-                };
-                let rb = reconstruct_luma(&pblk, &lev, qstep, scan, bd);
-                // real reconstruction SSE vs source for this TU
+    let mut pblk = [0f32; 1024];
+    let mut resid = [0f32; 1024];
+    // Basis::project always uses plain EOB truncation, irrespective of any
+    // small-block RDOQ setting. Use the same operation with a reused buffer.
+    let mut plain = luma.clone();
+    plain.rdoq = None;
+    let mut encode_mode = |recy: &mut [f32],
+                           m: usize,
+                           adelta: i32,
+                           bound: Option<f32>,
+                           levels: &mut [Vec<f32>; 4]|
+     -> Option<(f32, f32)> {
+        // The final winner-only RDOQ pass needs bits and recon, never SSE.
+        let lambda = if bound.is_some() {
+            search_lambda
+        } else {
+            rdoq_lambda
+        };
+        let save_levels = keep_levels && (!recode || bound.is_none());
+        let signal = if m == palette::PAL_MODE {
+            pal.as_ref().expect("palette candidate").1
+        } else if m >= 5 {
+            9.0
+        } else if m != 0 {
+            6.0
+        } else {
+            0.0
+        };
+        let mut cost = 0f32;
+        let mut sse = 0f32;
+        for (i, &(ty, tx)) in POS.iter().enumerate() {
+            let (y0, x0) = (sb_y + ty, sb_x + tx);
+            if m == palette::PAL_MODE {
+                let pp = &pal.as_ref().expect("palette candidate").0;
+                for (dst, src) in pblk
+                    .as_chunks_mut::<32>()
+                    .0
+                    .iter_mut()
+                    .zip(rect_rows(pp, 64, ty, tx, 32, 32))
+                {
+                    dst.copy_from_slice(src);
+                }
+            } else {
+                predict_luma_into(
+                    recy,
+                    &LumaPredictSpec {
+                        stride: pw,
+                        frame_width: width,
+                        frame_height: height,
+                        tx_index: i,
+                        y: y0,
+                        x: x0,
+                        mode: m,
+                        angle_delta: adelta,
+                        neutral,
+                    },
+                    &mut pblk,
+                );
+            }
+            fill_scaled_residual(&mut resid, yp, pw, y0, x0, &pblk, 32, 32, resid_scale);
+            let lev = &mut levels[if save_levels { i } else { 0 }];
+            if lambda > 0.0 {
+                cost += luma.project_scan_rdoq_into(&resid, &tables::SCAN, lev, |prm, l| {
+                    coder::rdoq_luma(prm, l, qc, scan, 1024, lambda)
+                });
+            } else {
+                plain.project_scan_into(&resid, 0.0, &tables::SCAN, lev);
+                cost += coeff_rate_f32(lev);
+            }
+            // Proxy rates and remaining distortion are nonnegative. The
+            // trellis subtracts EOB prices, so wait for its complete rate.
+            // Ties retain the incumbent. The next mode overwrites all its
+            // intra-block references before reading them.
+            if (lambda <= 0.0 || i == 3)
+                && mode_lambda.is_finite()
+                && mode_lambda >= 0.0
+                && bound.is_some_and(|best| {
+                    best.is_finite()
+                        && crate::av2::rd::rd_cost(sse, cost + signal, mode_lambda) >= best
+                })
+            {
+                return None;
+            }
+            let rb = reconstruct_luma(&pblk, lev, qstep, scan, bd);
+            if bound.is_some() {
                 sse += rect_sse_f32(
                     &PlaneRect {
                         plane: yp,
@@ -811,30 +920,16 @@ pub(super) fn encode_luma_sb(
                     32,
                     32,
                 );
-                put_block(recy, pw, y0, x0, 32, &rb);
-                tus[i] = levels_to_coeffs(&lev);
             }
-            // Mode-signaling cost (once per 64x64 block). DC is cheapest; SMOOTH/PAETH
-            // and directional cost a few extra bits (directional a bit more for the
-            // set/idx symbols), so only win when they earn them.
-            if m == palette::PAL_MODE {
-                cost += pal.as_ref().map_or(0.0, |p| p.1);
-            } else if m != 0 {
-                cost += if m >= 5 { 9.0 } else { 6.0 };
-            }
-            (tus, cost, sse)
-        };
-    // Stage 1 — cheap SATD prune. Score each (mode, angle) by the SATD of its
-    // prediction vs source (predict-only: no forward transform, RDOQ or
-    // reconstruct), keep only the top-K, and run the expensive SSE/RD pass on
-    // those. SATD tracks post-transform coding cost well, so the true winner is
-    // essentially always in the top few. The prediction is written into `recy` so
-    // subsequent 32x32 sub-blocks predict from the prior ones (as the real coder
-    // does); TU[0] always predicts from the SB's finalized neighbors, and the
-    // full Stage-2 pass overwrites `recy` correctly, so this scratch use is safe.
-    let satd_of_mode = |recy: &mut [f32], m: usize, adelta: i32| -> u64 {
+            put_block(recy, pw, y0, x0, 32, &rb);
+        }
+        Some((cost + signal, sse))
+    };
+    // Screen with SATD in coding order. TU[0] reads only neighbours outside
+    // this SB. Each later TU reads edges written by this same candidate.
+    let satd_of_mode = |recy: &mut [f32], m: usize, adelta: i32, cutoff: u64| -> u64 {
         let mut satd = 0u64;
-        let mut pblk = [0f32; 1024];
+        let mut pred = [0f32; 1024];
         for (i, &(ty, tx)) in POS.iter().enumerate() {
             let (y0, x0) = (sb_y + ty, sb_x + tx);
             predict_luma_into(
@@ -850,10 +945,22 @@ pub(super) fn encode_luma_sb(
                     angle_delta: adelta,
                     neutral,
                 },
-                &mut pblk,
+                &mut pred,
             );
-            satd += crate::av2::metrics::satd_f32(&yp[y0 * pw + x0..], pw, &pblk, 32, 32, 32);
-            put_block(recy, pw, y0, x0, 32, &pblk);
+            satd += crate::av2::metrics::satd_f32(&yp[y0 * pw + x0..], pw, &pred, 32, 32, 32);
+            if satd >= cutoff {
+                break;
+            }
+            // Only the bottom row and right column feed later predictions.
+            if ty == 0 {
+                let start = (y0 + 31) * pw + x0;
+                recy[start..start + 32].copy_from_slice(&pred[31 * 32..]);
+            }
+            if tx == 0 {
+                for (y, row) in pred.as_chunks::<32>().0.iter().enumerate() {
+                    recy[(y0 + y) * pw + x0 + 31] = row[31];
+                }
+            }
         }
         satd
     };
@@ -862,83 +969,152 @@ pub(super) fn encode_luma_sb(
     } else {
         8
     };
-    // Hierarchical screen when `refine` > 0: nominal angles first, then the angle
-    // deltas around the `refine` SATD-best directional modes only.
-    let refine = if quant.prune & PRUNE_PROBE != 0 { 2 } else { 0 };
-    let cands: Vec<(usize, i32)> = if cands.len() > keep {
-        let mut ranked: Vec<(u64, (usize, i32))> = if refine > 0 {
-            let mut r: Vec<(u64, (usize, i32))> = cands
-                .iter()
-                .filter(|&&(_, d)| d == 0)
-                .map(|&(m, d)| (satd_of_mode(recy, m, d), (m, d)))
-                .collect();
-            let mut roots: Vec<(u64, usize)> = r
-                .iter()
-                .filter(|&&(_, (m, _))| m >= 5)
-                .map(|&(sc, (m, _))| (sc, m))
-                .collect();
-            roots.sort_by_key(|&(sc, _)| sc);
-            for (_, m) in roots.into_iter().take(refine) {
-                for &(cm, d) in cands.iter().filter(|&&(cm, d)| cm == m && d != 0) {
-                    r.push((satd_of_mode(recy, cm, d), (cm, d)));
-                }
-            }
-            r
-        } else {
-            cands
-                .iter()
-                .map(|&(m, d)| (satd_of_mode(recy, m, d), (m, d)))
-                .collect()
-        };
-        ranked.sort_by_key(|&(s, _)| s);
-        ranked.truncate(keep);
-        ranked.into_iter().map(|(_, md)| md).collect()
-    } else {
-        cands
-    };
-    // Mode-RD weight in pixel-SSE per bit: rdoq_lambda is level^2/bit, qstep^2 is
-    // pixel^2/level^2, so their product converts coded bits to the SSE domain. This makes
-    // the mode search a proper rate-distortion decision instead of cheapest-to-code.
-    let mut cands = cands;
-    if pal.is_some() {
-        cands.push((palette::PAL_MODE, 0));
-    }
-    let mode_lambda = luma_mode_lambda(rdoq_lambda, qstep, pixel_lambda);
+    let cands = shortlist_sb_modes(
+        base_modes,
+        dir_deltas,
+        keep,
+        quant.prune & PRUNE_PROBE != 0,
+        |m, d, cutoff| satd_of_mode(recy, m, d, cutoff),
+    );
     let mut best_bits = 0f32;
-    for &(m, d) in &cands {
-        let (tus, cost, sse) = encode_mode(recy, m, d, search_lambda);
+    for (m, d) in cands
+        .into_iter()
+        .chain(pal.as_ref().map(|_| (palette::PAL_MODE, 0)))
+    {
+        let Some((cost, sse)) = encode_mode(recy, m, d, Some(best_cost), &mut trial_levels) else {
+            continue;
+        };
         let j = crate::av2::rd::rd_cost(sse, cost, mode_lambda);
         if j < best_cost {
             best_cost = j;
             best_bits = cost;
             best_mode = m;
             best_delta = d;
-            best_tus = tus;
-            for (dst_row, src_row) in best_region
-                .as_chunks_mut::<64>()
-                .0
-                .iter_mut()
-                .zip(rect_rows(recy, pw, sb_y, sb_x, 64, 64))
-            {
-                dst_row.copy_from_slice(src_row);
+            if !recode {
+                if keep_levels {
+                    std::mem::swap(&mut trial_levels, &mut best_levels);
+                }
+                for (dst_row, src_row) in best_region
+                    .as_chunks_mut::<64>()
+                    .0
+                    .iter_mut()
+                    .zip(rect_rows(recy, pw, sb_y, sb_x, 64, 64))
+                {
+                    dst_row.copy_from_slice(src_row);
+                }
             }
         }
     }
-    if speed.per_candidate_rdoq() || rdoq_lambda <= 0.0 {
-        // Winner already coded at the final RDOQ setting (or RDOQ is off):
-        // restore the saved winning reconstruction.
-        for (dst_row, src_row) in
-            rect_rows_mut(recy, pw, sb_y, sb_x, 64, 64).zip(best_region.as_chunks::<64>().0.iter())
-        {
-            dst_row.copy_from_slice(src_row);
+    if recode {
+        (best_bits, _) = encode_mode(recy, best_mode, best_delta, None, &mut trial_levels)
+            .expect("unbounded winner pass");
+        best_levels = trial_levels;
+    } else {
+        put_block(recy, pw, sb_y, sb_x, 64, &best_region);
+    }
+    LumaSbResult {
+        levels: best_levels,
+        mode: best_mode,
+        delta: best_delta as i8,
+        bits: best_bits,
+    }
+}
+
+/// Maintain the same stable top K as a full SATD sort. A nominal direction
+/// can be discarded only if it loses both the global and refinement rankings.
+fn shortlist_sb_modes(
+    modes: &[usize],
+    deltas: &[i32],
+    keep: usize,
+    refine: bool,
+    mut score: impl FnMut(usize, i32, u64) -> u64,
+) -> Vec<(usize, i32)> {
+    let count = modes
+        .iter()
+        .map(|&m| if m >= 5 { deltas.len() } else { 1 })
+        .sum::<usize>();
+    let all = || {
+        modes.iter().flat_map(|&m| {
+            let ds = if m >= 5 { deltas } else { &deltas[..1] };
+            ds.iter().map(move |&d| (m, d))
+        })
+    };
+    if count <= keep {
+        return all().collect();
+    }
+    let mut ranked: Vec<(u64, (usize, i32))> = Vec::with_capacity(keep + 1);
+    let mut visit = |m, d, root_cutoff| {
+        let cutoff = if ranked.len() == keep {
+            u64::max(ranked[keep - 1].0, root_cutoff)
+        } else {
+            u64::MAX
+        };
+        let s = score(m, d, cutoff);
+        let i = ranked.partition_point(|&(v, _)| v <= s);
+        if i < keep {
+            ranked.insert(i, (s, (m, d)));
+            ranked.truncate(keep);
+        }
+        s
+    };
+    if refine && deltas.len() > 1 {
+        let mut roots = [(u64::MAX, 0usize); 2];
+        for &m in modes {
+            let s = visit(m, 0, if m >= 5 { roots[1].0 } else { 0 });
+            if m >= 5 && s < roots[1].0 {
+                roots[1] = (s, m);
+                if s < roots[0].0 {
+                    roots.swap(0, 1);
+                }
+            }
+        }
+        for (_, m) in roots {
+            if m >= 5 {
+                for &d in &deltas[1..] {
+                    visit(m, d, 0);
+                }
+            }
         }
     } else {
-        // Winner-only RDOQ: re-encode the chosen mode with real RDOQ.
-        let (tus, cost, _) = encode_mode(recy, best_mode, best_delta, rdoq_lambda);
-        best_tus = tus;
-        best_bits = cost;
+        for (m, d) in all() {
+            visit(m, d, 0);
+        }
     }
-    (best_tus, best_mode, best_delta as i8, best_bits)
+    ranked.into_iter().map(|(_, md)| md).collect()
+}
+
+#[test]
+fn sb_shortlist_matches_stable_sort_with_ties_and_refinement() {
+    let modes: Vec<_> = (0..=12).collect();
+    let deltas = [0, -1, 1, -2, 2, -3, 3];
+    for refine in [false, true] {
+        for keep in [4, 8] {
+            for modulus in [1, 3, 7, 31] {
+                let satd = |m: usize, d: i32| (m as i32 * 13 + d * 7).rem_euclid(modulus) as u64;
+                let mut full = Vec::new();
+                for &m in &modes {
+                    full.push((m, 0));
+                    if !refine && m >= 5 {
+                        full.extend(deltas[1..].iter().map(|&d| (m, d)));
+                    }
+                }
+                if refine {
+                    let mut roots: Vec<_> = (5..=12).collect();
+                    roots.sort_by_key(|&m| satd(m, 0));
+                    for &m in &roots[..2] {
+                        full.extend(deltas[1..].iter().map(|&d| (m, d)));
+                    }
+                }
+                full.sort_by_key(|&(m, d)| satd(m, d));
+                let got = shortlist_sb_modes(&modes, &deltas, keep, refine, |m, d, cutoff| {
+                    satd(m, d).min(cutoff)
+                });
+                assert_eq!(got, full[..keep]);
+            }
+        }
+    }
+    let unscreened = shortlist_sb_modes(&[0, 1, 2], &deltas, 4, true, |_, _, _| unreachable!());
+    assert_eq!(unscreened, [(0, 0), (1, 0), (2, 0)]);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1176,6 +1352,12 @@ pub(super) fn encode_luma_leaf32(
 }
 
 pub(crate) fn predict_luma_leaf_tu(recy: &[f32], spec: &LumaLeafPredictSpec) -> Vec<f32> {
+    let mut out = vec![0.; 1024];
+    predict_luma_leaf_tu_into(recy, spec, &mut out);
+    out
+}
+
+fn predict_luma_leaf_tu_into(recy: &[f32], spec: &LumaLeafPredictSpec, out: &mut [f32]) {
     let &LumaLeafPredictSpec {
         stride: pw,
         mi_cols: mc,
@@ -1191,7 +1373,7 @@ pub(crate) fn predict_luma_leaf_tu(recy: &[f32], spec: &LumaLeafPredictSpec) -> 
     } = spec;
     let (y0, x0) = (sb_y + ty, sb_x + tx);
     if m == 0 {
-        return vec![dc_pred(recy, pw, y0, x0, 32, neutral); 1024];
+        return out.fill(dc_pred(recy, pw, y0, x0, 32, neutral));
     }
     let have_above = y0 > 0;
     let have_left = x0 > 0;
@@ -1241,7 +1423,7 @@ pub(crate) fn predict_luma_leaf_tu(recy: &[f32], spec: &LumaLeafPredictSpec) -> 
             available_left: avail_left,
         },
     );
-    dispatch_intra_pred(
+    dispatch_intra_pred_into(
         2 * neutral as i32 - 1,
         m,
         0,
@@ -1252,6 +1434,7 @@ pub(crate) fn predict_luma_leaf_tu(recy: &[f32], spec: &LumaLeafPredictSpec) -> 
         have_left,
         32 + tr_px as i32,
         32 + bl_px as i32,
+        out,
     )
 }
 
@@ -1466,6 +1649,55 @@ pub(super) fn encode_luma_leaf_s32x32(
     dir: Option<LeafDirSearch<'_>>,
     forced: Option<(usize, i32)>,
 ) -> (Vec<Coeff>, usize, i8) {
+    let (lev, mode, delta) = search_luma_leaf_s32x32(recy, source, block, quant, dir, forced);
+    (levels_to_coeffs(&lev), mode, delta)
+}
+
+// A partition probe needs only the rate. Preserve the original sparse
+// packing, including the 32-entry reductions and the padded final group.
+fn probe_rate32(lev: &[f32]) -> f32 {
+    let mut packed = [0.0; 32];
+    let mut n = 0;
+    let mut bits = 0.0;
+    for &v in helpers::active_levels(lev) {
+        if v != 0.0 {
+            packed[n] = (v as i32).unsigned_abs() as f32;
+            n += 1;
+            if n == 32 {
+                bits += coeff_rate_f32(&packed);
+                n = 0;
+            }
+        }
+    }
+    if n > 0 {
+        packed[n..].fill(0.0);
+        bits += coeff_rate_f32(&packed);
+    }
+    bits
+}
+
+#[test]
+fn probe_rate32_preserves_sparse_groups() {
+    let mut lev = [0f32; 1024];
+    for i in 0..=1024 {
+        if i > 0 {
+            lev[((i - 1) * 283) % 1024] = (i as i32 * 503 % 617 - 308) as f32;
+        }
+        assert_eq!(
+            probe_rate32(&lev).to_bits(),
+            coeff_tu_rate_proxy_f32(&levels_to_coeffs(&lev)).to_bits()
+        );
+    }
+}
+
+fn search_luma_leaf_s32x32(
+    recy: &mut [f32],
+    source: &LumaSource<'_>,
+    block: &LumaGridBlock,
+    quant: &LumaQuantSpec<'_>,
+    dir: Option<LeafDirSearch<'_>>,
+    forced: Option<(usize, i32)>,
+) -> (Vec<f32>, usize, i8) {
     let &LumaSource {
         plane: yp,
         stride: pw,
@@ -1488,7 +1720,7 @@ pub(super) fn encode_luma_leaf_s32x32(
         bit_depth: bd,
         ..
     } = quant;
-    let cands: &[usize] = if speed.reduced_modes() {
+    let cands_base: &[usize] = if speed.reduced_modes() {
         &[0usize, 1, 2]
     } else {
         &[0usize, 1, 2, 3, 4]
@@ -1498,22 +1730,35 @@ pub(super) fn encode_luma_leaf_s32x32(
     } else {
         0.0
     };
-    // Single TU: no intra-leaf feedback, so a mode is fully described by its
-    // (recon, coeffs, cost) and the winner can simply be re-projected with RDOQ.
     // Every candidate predicts from the same neighbourhood: share its edges.
-    let refs = std::cell::RefCell::new(SquareRefCache::default());
-    let predict_dir = |recy: &[f32], m: usize, d: i32, out: &mut [f32]| {
+    let square = |ds: LeafDirSearch<'_>| SquareLumaBlock {
+        stride: pw,
+        frame_width: ds.frame_width,
+        frame_height: ds.frame_height,
+        y: sb_y,
+        x: sb_x,
+        size: 32,
+    };
+    let mut refs = SquareRefCache::default();
+    // With unified pruning DC is guaranteed a trial. If every coded reference
+    // (including extensions and corner) equals DC, all other intra modes
+    // reconstruct identically and cost at least as much. Palette is separate.
+    let dc_only = forced.is_none()
+        && quant.prune & PRUNE_LARGE != 0
+        && dir.is_some_and(|ds| {
+            let (top, left, corner, _, _) =
+                refs.refs
+                    .insert(square_refs(recy, &square(ds), ds.coded, neutral));
+            *corner >= 0
+                && *corner < 1 << bd
+                && top[..64].iter().chain(&left[..64]).all(|v| *v == *corner)
+                && dc_pred(recy, pw, sb_y, sb_x, 32, neutral) == *corner as f32
+        });
+    let mut predict_dir = |recy: &[f32], m: usize, d: i32, out: &mut [f32]| {
         let ds = dir.expect("directional candidate without a dir search");
         predict_luma_square_cached(
             recy,
-            &SquareLumaBlock {
-                stride: pw,
-                frame_width: ds.frame_width,
-                frame_height: ds.frame_height,
-                y: sb_y,
-                x: sb_x,
-                size: 32,
-            },
+            &square(ds),
             ds.coded,
             SquareLumaMode {
                 mode: m,
@@ -1523,7 +1768,7 @@ pub(super) fn encode_luma_leaf_s32x32(
             },
             neutral,
             bd,
-            &mut refs.borrow_mut(),
+            &mut refs,
             out,
         )
     };
@@ -1541,57 +1786,144 @@ pub(super) fn encode_luma_leaf_s32x32(
     } else {
         None
     };
-    let encode_mode =
-        |recy: &[f32], (m, d): (usize, i32), lambda: f32| -> ([f32; 1024], Vec<Coeff>, f32, f32) {
-            // Every non-DC mode predicts from the coded-mi mask when it is known:
-            // SMOOTH reads one sample past the TU (left[bh] / above[bw]), so the true
-            // bottom-left / top-right availability matters outside the quad tree.
-            let pblk = if m == palette::PAL_MODE {
-                pal.as_ref().expect("palette candidate").0.clone()
-            } else if m >= 5 || (m >= 1 && dir.is_some()) {
-                let mut p = vec![0f32; 1024];
-                predict_dir(recy, m, d, &mut p);
-                p
-            } else {
-                predict_luma_leaf_tu(
-                    recy,
-                    &LumaLeafPredictSpec {
-                        stride: pw,
-                        mi_cols: mc,
-                        mi_rows: mr,
-                        block_y: sb_y,
-                        block_x: sb_x,
-                        tx_y: 0,
-                        tx_x: 0,
-                        tx_index: 0,
-                        mode: m,
-                        neutral,
-                        split_leaf: true,
-                    },
-                )
-            };
-            let mut resid = [0f32; 1024];
-            fill_scaled_residual(
-                &mut resid,
-                yp,
-                pw,
-                sb_y,
-                sb_x,
-                &pblk,
-                32,
-                32,
-                luma.qstep as f32 / qstep as f32,
-            );
-            let mut cost = 0f32;
-            let lev = project_luma_rdoq(luma, &resid, scan, qc, &mut cost, lambda);
-            if m == palette::PAL_MODE {
-                cost += pal.as_ref().map_or(0.0, |p| p.1);
-            } else if m >= 5 {
-                cost += 9.0;
-            } else if m != 0 {
-                cost += 6.0;
+    let predict_base = |m, out: &mut [f32]| {
+        predict_luma_leaf_tu_into(
+            recy,
+            &LumaLeafPredictSpec {
+                stride: pw,
+                mi_cols: mc,
+                mi_rows: mr,
+                block_y: sb_y,
+                block_x: sb_x,
+                tx_y: 0,
+                tx_x: 0,
+                tx_index: 0,
+                mode: m,
+                neutral,
+                split_leaf: true,
+            },
+            out,
+        )
+    };
+    let mut p = [0f32; 1024];
+    // SATD prune (same as encode_luma_sb): this is a single 32x32 TU with no
+    // intra-leaf feedback, so every mode's prediction is independent — SATD-rank
+    // them (predict-only) and full-encode just the top-K.
+    // Unified prune (`prk32` = K): every non-DC candidate, directional ones
+    // included, is SATD-ranked together and only the best K are coded.
+    let prk32 = if quant.prune & PRUNE_LARGE != 0 { 2 } else { 0 };
+    let keep = if prk32 > 0 {
+        usize::MAX
+    } else if speed.reduced_modes() {
+        2
+    } else {
+        3
+    };
+    let mut cands = Vec::with_capacity(9);
+    if let Some(md) = forced {
+        cands.push(md);
+    } else if dc_only {
+        cands.push((0, 0));
+    } else {
+        // The unified screen always keeps DC. Score each other mode once,
+        // retaining the original nondirectional-before-directional tie order.
+        let mut ranked = Vec::with_capacity(8);
+        let rank_nondir = prk32 > 0 || cands_base.len() > keep;
+        for &m in cands_base {
+            if !rank_nondir || (m == 0 && prk32 > 0) {
+                cands.push((m, 0));
+                continue;
             }
-            let rb = reconstruct_luma(&pblk, &lev, qstep, scan, bd);
+            predict_base(m, &mut p);
+            let score = crate::av2::metrics::satd_f32(&yp[sb_y * pw + sb_x..], pw, &p, 32, 32, 32);
+            ranked.push((score, (m, 0)));
+        }
+        if prk32 == 0 {
+            ranked.sort_by_key(|&(s, _)| s);
+            ranked.truncate(keep);
+        }
+        if let Some(ds) = dir.filter(|_| speed.try_directional()) {
+            ranked.extend(ranked_directions(
+                3,
+                speed.try_angle_deltas(),
+                ds.refine,
+                |m, d| {
+                    predict_dir(recy, m, d, &mut p);
+                    crate::av2::metrics::satd_f32(&yp[sb_y * pw + sb_x..], pw, &p, 32, 32, 32)
+                },
+            ));
+        }
+        if prk32 > 0 {
+            ranked.sort_by_key(|&(s, _)| s);
+            ranked.truncate(prk32);
+        }
+        cands.extend(ranked.into_iter().map(|(_, md)| md));
+    }
+    if forced.is_none() && pal.is_some() {
+        cands.push((palette::PAL_MODE, 0));
+    }
+    let mut best_cost = f32::INFINITY;
+    let mut best_mode = (0usize, 0i32);
+    let mut best_levels = Vec::new();
+    let mut best_region = [0f32; 32 * 32];
+    let mode_lambda = luma_mode_lambda(rdoq_lambda, qstep, pixel_lambda);
+    let recode = !speed.per_candidate_rdoq() && rdoq_lambda > 0.0;
+    let scale = luma.qstep as f32 / qstep as f32;
+    let mut levels = Vec::new();
+    let mut best_prm = [0f32; 1024];
+    let mut trimmed = [0f32; 1024];
+    let mut resid = [0f32; 1024];
+    for &(m, d) in &cands {
+        // SATD uses the legacy leaf edges for smooth modes. RD uses the
+        // coded-mi mask instead, so those predictions can differ.
+        let signal = if m == palette::PAL_MODE {
+            let (pred, bits) = pal.as_ref().expect("palette candidate");
+            p.copy_from_slice(pred);
+            *bits
+        } else {
+            if m >= 5 || (m >= 1 && dir.is_some()) {
+                predict_dir(recy, m, d, &mut p);
+            } else {
+                predict_base(m, &mut p);
+            }
+            if m >= 5 {
+                9.0
+            } else if m != 0 {
+                6.0
+            } else {
+                0.0
+            }
+        };
+        fill_scaled_residual(&mut resid, yp, pw, sb_y, sb_x, &p, 32, 32, scale);
+        // Fast and Medium score EOB-trimmed levels but trellis the raw
+        // winner. Keep the untrimmed projection and magnitudes, avoiding
+        // a second prediction, forward transform and quantization.
+        let forward_scan = if search_lambda > 0.0 {
+            scan
+        } else {
+            &tables::SCAN
+        };
+        let won = luma.project_scan_rdoq_into(&resid, forward_scan, &mut levels, |prm, raw| {
+            let (lev, rate): (&[f32], f32) = if search_lambda > 0.0 {
+                let r = coder::rdoq_luma(prm, raw, qc, scan, 1024, search_lambda);
+                (raw, r)
+            } else {
+                let trial = if recode {
+                    trimmed.copy_from_slice(raw);
+                    &mut trimmed[..]
+                } else {
+                    raw
+                };
+                proj::rdoq_truncate_eob(trial, prm, proj::RDOQ_EOB_T);
+                (&*trial, coeff_rate_f32(trial))
+            };
+            let rate = rate + signal;
+            // The final rate is known, even after negative EOB adjustments.
+            // Distortion cannot improve a losing or tied candidate.
+            if mode_lambda * rate >= best_cost {
+                return false;
+            }
+            let rb = reconstruct_luma(&p, lev, qstep, scan, bd);
             let sse = rect_sse_f32(
                 &PlaneRect {
                     plane: yp,
@@ -1608,128 +1940,44 @@ pub(super) fn encode_luma_leaf_s32x32(
                 32,
                 32,
             );
-            (rb, levels_to_coeffs(&lev), cost, sse)
-        };
-    // SATD prune (same as encode_luma_sb): this is a single 32x32 TU with no
-    // intra-leaf feedback, so every mode's prediction is independent — SATD-rank
-    // them (predict-only) and full-encode just the top-K.
-    // Unified prune (`prk32` = K): every non-DC candidate, directional ones
-    // included, is SATD-ranked together and only the best K are coded.
-    let prk32 = if quant.prune & PRUNE_LARGE != 0 { 2 } else { 0 };
-    let keep = if prk32 > 0 {
-        usize::MAX
-    } else if speed.reduced_modes() {
-        2
-    } else {
-        3
-    };
-    let mut satd_nondir: Vec<(u64, usize)> = Vec::new();
-    let cands: Vec<usize> = if forced.is_some() {
-        Vec::new()
-    } else if prk32 > 0 || cands.len() > keep {
-        let mut ranked: Vec<(u64, usize)> = cands
-            .iter()
-            .map(|&m| {
-                let pblk = predict_luma_leaf_tu(
-                    recy,
-                    &LumaLeafPredictSpec {
-                        stride: pw,
-                        mi_cols: mc,
-                        mi_rows: mr,
-                        block_y: sb_y,
-                        block_x: sb_x,
-                        tx_y: 0,
-                        tx_x: 0,
-                        tx_index: 0,
-                        mode: m,
-                        neutral,
-                        split_leaf: true,
-                    },
-                );
-                (
-                    crate::av2::metrics::satd_f32(&yp[sb_y * pw + sb_x..], pw, &pblk, 32, 32, 32),
-                    m,
-                )
-            })
-            .collect();
-        ranked.sort_by_key(|&(s, _)| s);
-        ranked.truncate(keep);
-        satd_nondir = ranked.clone();
-        ranked.into_iter().map(|(_, m)| m).collect()
-    } else {
-        cands.to_vec()
-    };
-    let mut cands: Vec<(usize, i32)> = cands.into_iter().map(|m| (m, 0)).collect();
-    let dir_keep = 3;
-    if let Some(md) = forced {
-        // Replay of a captured winner: code just that candidate.
-        cands.push(md);
-    } else if dir.is_some() && dir_keep > 0 && speed.try_directional() {
-        cands.extend(screen_directional(
-            dir_keep,
-            speed.try_angle_deltas(),
-            dir.map_or(8, |d| d.refine),
-            |m, d| {
-                let mut p = [0f32; 1024];
-                predict_dir(recy, m, d, &mut p);
-                crate::av2::metrics::satd_f32(&yp[sb_y * pw + sb_x..], pw, &p, 32, 32, 32)
-            },
-        ));
-    }
-    if forced.is_none() && prk32 > 0 && cands.len() > prk32 {
-        // DC stays; the rest compete on SATD.
-        let mut ranked: Vec<(u64, (usize, i32))> = cands
-            .iter()
-            .filter(|&&(m, _)| m != 0)
-            .map(|&(m, d)| {
-                let s = match satd_nondir
-                    .iter()
-                    .find(|&&(_, nm)| nm == m && d == 0 && m < 5)
-                {
-                    Some(&(s, _)) => s,
-                    None => {
-                        let mut p = [0f32; 1024];
-                        predict_dir(recy, m, d, &mut p);
-                        crate::av2::metrics::satd_f32(&yp[sb_y * pw + sb_x..], pw, &p, 32, 32, 32)
-                    }
-                };
-                (s, (m, d))
-            })
-            .collect();
-        ranked.sort_by_key(|&(s, _)| s);
-        let has_dc = cands.iter().any(|&(m, _)| m == 0);
-        cands = has_dc
-            .then_some((0, 0))
-            .into_iter()
-            .chain(ranked.into_iter().take(prk32).map(|(_, md)| md))
-            .collect();
-    }
-    if forced.is_none() && pal.is_some() {
-        cands.push((palette::PAL_MODE, 0));
-    }
-    let mut best_cost = f32::INFINITY;
-    let mut best_mode = (0usize, 0i32);
-    let mut best_tu: Vec<Coeff> = Vec::new();
-    let mut best_region = [0f32; 32 * 32];
-    let mode_lambda = luma_mode_lambda(rdoq_lambda, qstep, pixel_lambda);
-    for &md in &cands {
-        let (rb, tu, rate, sse) = encode_mode(recy, md, search_lambda);
-        let j = crate::av2::rd::rd_cost(sse, rate, mode_lambda);
-        if j < best_cost {
-            best_cost = j;
-            best_mode = md;
-            best_tu = tu;
-            best_region.copy_from_slice(&rb);
+            let j = crate::av2::rd::rd_cost(sse, rate, mode_lambda);
+            if j < best_cost {
+                best_cost = j;
+                if recode {
+                    best_prm.copy_from_slice(prm);
+                    best_region.copy_from_slice(&p);
+                } else {
+                    best_region.copy_from_slice(&rb);
+                }
+                true
+            } else {
+                false
+            }
+        });
+        if won {
+            best_mode = (m, d);
+            std::mem::swap(&mut levels, &mut best_levels);
         }
     }
-    if !speed.per_candidate_rdoq() && rdoq_lambda > 0.0 {
-        // Winner-only RDOQ: re-project the chosen mode with real RDOQ.
-        let (rb, tu, _, _) = encode_mode(recy, best_mode, rdoq_lambda);
-        best_tu = tu;
-        best_region.copy_from_slice(&rb);
+    if recode {
+        // The proxy uses the canonical 32x32 scan. Preserve the original
+        // winner pass for a different scan, or the default DC fallback
+        // if an extreme tuning value left no finite winner.
+        if best_levels.is_empty() || !std::ptr::eq(scan, tables::SCAN.as_slice()) {
+            if best_levels.is_empty() {
+                predict_base(0, &mut best_region);
+            }
+            fill_scaled_residual(&mut resid, yp, pw, sb_y, sb_x, &best_region, 32, 32, scale);
+            luma.project_scan_rdoq_into(&resid, scan, &mut best_levels, |prm, raw| {
+                coder::rdoq_luma(prm, raw, qc, scan, 1024, rdoq_lambda)
+            });
+        } else {
+            coder::rdoq_luma(&best_prm, &mut best_levels, qc, scan, 1024, rdoq_lambda);
+        }
+        best_region = reconstruct_luma(&best_region, &best_levels, qstep, scan, bd);
     }
     put_block(recy, pw, sb_y, sb_x, 32, &best_region);
-    (best_tu, best_mode.0, best_mode.1 as i8)
+    (best_levels, best_mode.0, best_mode.1 as i8)
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1828,29 +2076,28 @@ pub(super) struct ChromaProbe<'a> {
     pub(super) full: bool,
 }
 
-impl ChromaProbe<'_> {
-    /// Code an `n`x`n` chroma block (both planes) at chroma (cy, cx) into the recon and
-    /// return its (SSE, bits).
-    fn code(&mut self, cy: usize, cx: usize, n: usize, quant: &LumaQuantSpec<'_>) -> (f32, f32) {
-        let _qm = crate::av2::qm::ChromaScope::new();
-        if !self.full {
-            return self.code_tu(cy, cx, n, quant);
-        }
-        let (cy, cx, n) = (2 * cy, 2 * cx, 2 * n);
-        if n <= 32 {
-            return self.code_tu(cy, cx, n, quant);
-        }
-        let (mut d, mut r) = (0.0, 0.0);
-        for (dy, dx) in [(0, 0), (0, 32), (32, 0), (32, 32)] {
-            let (dd, rr) = self.code_tu(cy + dy, cx + dx, 32, quant);
-            d += dd;
-            r += rr;
-        }
-        (d, r)
-    }
+/// Reused for every luma and chroma candidate of one partition search.
+/// Each projection overwrites every scan position, including the zeros.
+struct ProbeScratch {
+    levels: Vec<f32>,
+    ranked: Vec<(u64, (usize, i32))>,
+    residual: [f32; 1024],
+    reconstruction: [f32; 1024],
+}
 
-    /// Code one `n`x`n` chroma TU at plane position (cy, cx).
-    fn code_tu(&mut self, cy: usize, cx: usize, n: usize, quant: &LumaQuantSpec<'_>) -> (f32, f32) {
+impl ChromaProbe<'_> {
+    /// Code a chroma TU on both planes. Coordinates are in 4:2:0 units.
+    fn code(
+        &mut self,
+        cy: usize,
+        cx: usize,
+        n: usize,
+        quant: &LumaQuantSpec<'_>,
+        scratch: &mut ProbeScratch,
+    ) -> (f32, f32) {
+        let _qm = crate::av2::qm::ChromaScope::new();
+        let (cy, cx, n) = self.plane_rect(cy, cx, n);
+        debug_assert!(n <= 32);
         let (basis, scan): (&Basis, &[u16]) = match n {
             32 => (self.bases[0], &tables::SCAN),
             16 => (self.bases[1], &SCAN16),
@@ -1873,14 +2120,30 @@ impl ChromaProbe<'_> {
                 quant.neutral,
                 quant.bit_depth,
             );
-            let resid = aq::scale_resid(
-                &get_residual_rect(src, self.stride, cy, cx, n, n, pred),
-                scale,
+            let resid = &mut scratch.residual[..n * n];
+            for (dst, row) in
+                resid
+                    .chunks_exact_mut(n)
+                    .zip(rect_rows(src, self.stride, cy, cx, n, n))
+            {
+                for (d, &v) in dst.iter_mut().zip(row) {
+                    *d = (v - pred) * scale;
+                }
+            }
+            let lev = &mut scratch.levels;
+            basis.project_scan_into(resid, 0.0, scan, lev);
+            let out = &mut scratch.reconstruction[..n * n];
+            itx422::reconstruct_chroma_into(
+                pred,
+                lev,
+                quant.qstep,
+                scan,
+                n,
+                n,
+                quant.bit_depth,
+                out,
             );
-            let lev = basis.project_scan(&resid, 0.0, scan);
-            let out =
-                itx422::reconstruct_chroma(pred, &lev, quant.qstep, scan, n, n, quant.bit_depth);
-            put_block_rect(rec, self.stride, cy, cx, n, n, &out);
+            put_block_rect(rec, self.stride, cy, cx, n, n, out);
             sse += pixel_sse_rounded_block(
                 src,
                 self.stride,
@@ -1891,7 +2154,7 @@ impl ChromaProbe<'_> {
                 n,
                 n,
             );
-            bits += coeff_rate_f32(&lev);
+            bits += coeff_rate_f32(lev);
         }
         (sse, bits)
     }
@@ -1905,15 +2168,15 @@ impl ChromaProbe<'_> {
         }
     }
 
-    fn save(&self, cy: usize, cx: usize, n: usize) -> [Vec<f32>; 2] {
+    fn save(&self, cy: usize, cx: usize, n: usize, saved: &mut [Vec<f32>; 2]) {
         let (cy, cx, n) = self.plane_rect(cy, cx, n);
-        let grab = |rec: &[f32]| {
-            rect_rows(rec, self.stride, cy, cx, n, n)
-                .flatten()
-                .copied()
-                .collect()
-        };
-        [grab(self.rec_u), grab(self.rec_v)]
+        for (dst, plane) in saved.iter_mut().zip([&*self.rec_u, &*self.rec_v]) {
+            dst.clear();
+            dst.reserve(n * n);
+            for row in rect_rows(plane, self.stride, cy, cx, n, n) {
+                dst.extend_from_slice(row);
+            }
+        }
     }
 
     fn restore(&mut self, cy: usize, cx: usize, n: usize, saved: &[Vec<f32>; 2]) {
@@ -1923,46 +2186,80 @@ impl ChromaProbe<'_> {
     }
 }
 
-/// Probe-side best non-directional luma mode for an `n`x`n` DCT leaf: returns the
-/// reconstruction (written into `recy`), its SSE and its bits (coefficients plus a
-/// flat mode cost). DC keeps the scalar predictor the coded leaves use. Within-SB
-/// top-right / bottom-left are treated as unavailable (an estimate only).
+/// Probe one 8x8 or 16x16 DCT leaf. Within-SB extensions are treated as
+/// unavailable. Keep the original scalar-predictor DC reconstruction and the
+/// stable mode order (DC wins ties).
 #[allow(clippy::too_many_arguments)]
-fn probe_square_luma(
+fn probe_square_luma<const AREA: usize>(
     recy: &mut [f32],
     source: &LumaSource<'_>,
     frame: (usize, usize),
     y: usize,
     x: usize,
-    n: usize,
     basis: &Basis,
     quant: &LumaQuantSpec<'_>,
     lambda: f32,
     leaf_modes: bool,
+    dir8: Option<&mut u32>,
+    scratch: &mut ProbeScratch,
 ) -> (f32, f32) {
     let pw = source.stride;
-    // Flat mode cost: 0 bits for DC, 6 for the other non-directional modes.
-    let mode_bits = |m: usize| -> f32 { if m == 0 { 0.0 } else { 6.0 } };
+    let n = AREA.isqrt();
+    debug_assert!(matches!(AREA, 64 | 256));
     let scan: &[u16] = if n == 16 { &SCAN16 } else { &SCAN8X8 };
     let scale = basis.qstep as f32 / quant.qstep as f32;
-    debug_assert!(n <= 16);
-    let mut src_buf = [0f32; 256];
-    for (d, &v) in src_buf
-        .iter_mut()
-        .zip(rect_rows(source.plane, pw, y, x, n, n).flatten())
+    let mut src = [0f32; AREA];
+    for (dst, row) in src
+        .chunks_exact_mut(n)
+        .zip(rect_rows(source.plane, pw, y, x, n, n))
     {
-        *d = v;
+        dst.copy_from_slice(row);
     }
-    let src = &src_buf[..n * n];
+    let sse = |rec: &[f32]| crate::av2::helpers::dist_rounded(&src, n, rec, n, n, n);
     let dc = dc_pred_rect(recy, pw, y, x, n, n, quant.neutral, quant.bit_depth);
-    // One candidate: levels + reconstruction into reused buffers.
-    let code = |pred: &[i32], lev: &mut Vec<f32>, rec: &mut Vec<f32>| {
-        let mut resid = [0f32; 256];
-        for ((r, &s), &p) in resid.iter_mut().zip(src).zip(pred) {
+    let resid = &mut scratch.residual[..AREA];
+    let lev = &mut scratch.levels;
+    for (r, &s) in resid.iter_mut().zip(&src) {
+        *r = (s - dc) * scale;
+    }
+    basis.project_scan_into(resid, 0.0, scan, lev);
+    let mut dc_rec = [0f32; AREA];
+    if n == 16 {
+        dc_rec.copy_from_slice(&itx422::reconstruct_luma16(
+            &[dc; 256],
+            lev,
+            quant.qstep,
+            &SCAN16,
+            quant.bit_depth,
+        ));
+    } else {
+        itx422::reconstruct_chroma_into(
+            dc,
+            lev,
+            quant.qstep,
+            scan,
+            n,
+            n,
+            quant.bit_depth,
+            &mut dc_rec,
+        );
+    }
+    let mut best = &mut dc_rec[..];
+    let mut candidate = &mut scratch.reconstruction[..AREA];
+    let mut best_dist = sse(best);
+    let mut best_rate = coeff_rate_f32(lev);
+    let mut best_cost = crate::av2::rd::rd_cost(best_dist, best_rate, lambda);
+    // All distortion terms are nonnegative. Bound first by the mode rate,
+    // then by the exact projected rate before paying for the inverse transform.
+    let mut code = |pred: &[i32], bits: f32, best_cost: &mut f32| {
+        for ((r, &s), &p) in resid.iter_mut().zip(&src).zip(pred) {
             *r = (s - p as f32) * scale;
         }
-        basis.project_scan_into(&resid[..n * n], 0.0, scan, lev);
-        rec.resize(n * n, 0.0);
+        basis.project_scan_into(resid, 0.0, scan, lev);
+        let r = coeff_rate_f32(lev) + bits;
+        if lambda * r >= *best_cost {
+            return;
+        }
         itx422::reconstruct_chroma_pred_tx_into(
             pred,
             lev,
@@ -1972,30 +2269,19 @@ fn probe_square_luma(
             n,
             quant.bit_depth,
             0,
-            rec,
+            candidate,
         );
+        let d = sse(candidate);
+        let c = crate::av2::rd::rd_cost(d, r, lambda);
+        if c < *best_cost {
+            *best_cost = c;
+            std::mem::swap(&mut best, &mut candidate);
+            best_dist = d;
+            best_rate = r;
+        }
     };
-    let (mut cand_lev, mut cand_rec) = (Vec::new(), Vec::new());
-    let sse = |rec: &[f32]| -> f32 { crate::av2::helpers::dist_rounded(src, n, rec, n, n, n) };
-    // DC keeps the reconstruction the probe always used (luma16 / scalar-pred paths).
-    let lev = basis.project_scan(
-        &get_residual_rect(source.plane, pw, y, x, n, n, dc)
-            .iter()
-            .map(|&v| v * scale)
-            .collect::<Vec<f32>>(),
-        0.0,
-        scan,
-    );
-    let rec: Vec<f32> = if n == 16 {
-        itx422::reconstruct_luma16(&[dc; 256], &lev, quant.qstep, &SCAN16, quant.bit_depth).to_vec()
-    } else {
-        itx422::reconstruct_chroma(dc, &lev, quant.qstep, scan, n, n, quant.bit_depth)
-    };
-    let d0 = sse(&rec);
-    let mut best = (rec, d0, 0.0f32);
-    let mut best_rate = coeff_rate_f32(&lev) + mode_bits(0);
-    let mut best_cost = crate::av2::rd::rd_cost(best.1, best_rate, lambda);
-    if leaf_modes {
+    // Subsampled callers still need the 8x8 directional picks even if DC wins.
+    if leaf_modes && (dir8.is_some() || best_cost > 6.0 * lambda) {
         let block = SquareLumaBlock {
             stride: pw,
             frame_width: frame.0,
@@ -2005,134 +2291,101 @@ fn probe_square_luma(
             size: n,
         };
         let no_coded = [0u8; 256];
-        let mut pbuf = [0f32; 256];
+        let mut pbuf = [0f32; AREA];
         let mut refs = SquareRefCache::default();
-        // SATD of every screened (mode, delta), and the non-directional predictions
-        // made while ranking, so neither is computed twice.
-        let mut dir_scores: Vec<((usize, i32), u64)> = Vec::with_capacity(24);
-        let mut nondir_pred = [[0f32; 256]; 4];
-        let mut have_nondir = [false; 4];
-        let mut cands: Vec<SquareLumaMode> = (1..=4usize).map(SquareLumaMode::nondir).collect();
-        // 16x16 and 8x8 leaves also code directional modes: the SATD-best few join
-        // the RD.
-        let dir_keep = 3;
-        let dir_size = n == 16 || (n == 8);
-        if dir_size && dir_keep > 0 && quant.speed.try_directional() {
+        let mut predict = |lm, out: &mut [f32]| {
+            predict_luma_square_cached(
+                recy,
+                &block,
+                &no_coded,
+                lm,
+                quant.neutral,
+                quant.bit_depth,
+                &mut refs,
+                out,
+            )
+        };
+        let mut nondir_pred = [[0f32; AREA]; 4];
+        let prune = quant.prune & PRUNE_PROBE != 0;
+        let mut ranked = [(0.0f32, SquareLumaMode::nondir(0)); 7];
+        let mut count = 0;
+        if best_cost > 6.0 * lambda {
+            for (i, (score, lm)) in ranked[..4].iter_mut().enumerate() {
+                *lm = SquareLumaMode::nondir(i + 1);
+                let pred = &mut nondir_pred[i];
+                predict(*lm, pred);
+                if prune {
+                    *score = crate::av2::metrics::satd_f32(&src, n, pred, n, n, n) as f32;
+                }
+            }
+            count = 4;
+        }
+        if quant.speed.try_directional() {
             let dir_lm = |mode, angle_delta| SquareLumaMode {
                 mode,
                 angle_delta,
                 smooth_neighbour: false,
             };
-            let refine = 2;
-            let picked =
-                screen_directional(dir_keep, quant.speed.try_angle_deltas(), refine, |m, d| {
-                    let p = &mut pbuf[..n * n];
-                    predict_luma_square_cached(
-                        recy,
-                        &block,
-                        &no_coded,
-                        dir_lm(m, d),
-                        quant.neutral,
-                        quant.bit_depth,
-                        &mut refs,
-                        p,
-                    );
-                    let sc = crate::av2::metrics::satd_f32(src, n, p, n, n, n);
-                    dir_scores.push(((m, d), sc));
-                    sc
-                });
-            if n == 8 {
-                PROBE_DIR8_LAST.with(|c| c.set(dir8_pack(&picked)));
+            let picked = &mut scratch.ranked;
+            rank_directions_into(
+                3,
+                quant.speed.try_angle_deltas(),
+                2,
+                |m, d| {
+                    predict(dir_lm(m, d), &mut pbuf);
+                    crate::av2::metrics::satd_f32(&src, n, &pbuf, n, n, n)
+                },
+                picked,
+            );
+            if let Some(out) = dir8 {
+                *out = dir8_pack(picked);
             }
-            cands.extend(picked.into_iter().map(|(m, d)| dir_lm(m, d)));
+            if count > 0 {
+                for &(score, (m, d)) in picked.iter() {
+                    ranked[count] = (score as f32, dir_lm(m, d));
+                    count += 1;
+                }
+            }
         }
-        // Unified SATD prune: rank every candidate by its prediction SATD and fully
-        // code only the best 2.
-        if quant.prune & PRUNE_PROBE != 0 {
-            let mut ranked: Vec<(f32, SquareLumaMode)> = cands
-                .iter()
-                .map(|&lm| {
-                    let screened = dir_scores
-                        .iter()
-                        .find(|&&(md, _)| lm.mode >= 5 && md == (lm.mode, lm.angle_delta));
-                    let satd = match screened {
-                        Some(&(_, sc)) => sc,
-                        None => {
-                            let pf = if lm.mode <= 4 {
-                                have_nondir[lm.mode - 1] = true;
-                                &mut nondir_pred[lm.mode - 1][..n * n]
-                            } else {
-                                &mut pbuf[..n * n]
-                            };
-                            predict_luma_square_cached(
-                                recy,
-                                &block,
-                                &no_coded,
-                                lm,
-                                quant.neutral,
-                                quant.bit_depth,
-                                &mut refs,
-                                pf,
-                            );
-                            crate::av2::metrics::satd_f32(src, n, pf, n, n, n)
-                        }
-                    } as f32;
-                    (satd, lm)
-                })
-                .collect();
-            ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
-            cands = ranked.into_iter().take(2).map(|(_, lm)| lm).collect();
+        if prune {
+            ranked[..count].sort_by(|a, b| a.0.total_cmp(&b.0));
+            count = count.min(2);
         }
-        for lm in cands {
+        for &(_, lm) in &ranked[..count] {
             let m = lm.mode;
-            let pf: &[f32] = if (1..=4).contains(&m) && have_nondir[m - 1] {
-                &nondir_pred[m - 1][..n * n]
+            let bits = if m >= 5 { 9.0 } else { 6.0 };
+            if best_cost <= lambda * bits {
+                continue;
+            }
+            let pf = if m <= 4 {
+                &nondir_pred[m - 1]
             } else {
-                let pf = &mut pbuf[..n * n];
-                predict_luma_square_cached(
-                    recy,
-                    &block,
-                    &no_coded,
-                    lm,
-                    quant.neutral,
-                    quant.bit_depth,
-                    &mut refs,
-                    pf,
-                );
-                pf
+                predict(lm, &mut pbuf);
+                &pbuf
             };
-            let mut p = [0i32; 256];
-            for (d, &v) in p.iter_mut().zip(pf.iter()) {
-                *d = v as i32;
-            }
-            code(&p[..n * n], &mut cand_lev, &mut cand_rec);
-            let d = sse(&cand_rec);
-            let bits = if m >= 5 { 9.0 } else { mode_bits(m) };
-            let r = coeff_rate_f32(&cand_lev) + bits;
-            let c = crate::av2::rd::rd_cost(d, r, lambda);
-            if c < best_cost {
-                best_cost = c;
-                std::mem::swap(&mut best.0, &mut cand_rec);
-                best.1 = d;
-                best_rate = r;
-            }
+            let p = pf.map(|v| v as i32);
+            code(&p, bits, &mut best_cost);
         }
     }
-    // Screen content: the palette candidate (DCT residual, palette syntax bits).
-    if let Some(pal) = luma_palette(source, frame, y, x, n, n, quant) {
-        let p: Vec<i32> = pal.pred().iter().map(|&v| v as i32).collect();
-        code(&p, &mut cand_lev, &mut cand_rec);
-        let d = sse(&cand_rec);
-        let r = coeff_rate_f32(&cand_lev) + pal.bits;
-        let c = crate::av2::rd::rd_cost(d, r, lambda);
-        if c < best_cost {
-            best = (cand_rec, d, 0.0);
-            best_rate = r;
-        }
+    // The probe already gathered this block for prediction and scoring.
+    if n >= 16
+        && palette::enabled()
+        && y + n <= frame.1
+        && x + n <= frame.0
+        && let Some(pal) = palette::search(&src, n, n, quant.bit_depth as u32, lambda)
+        && best_cost > lambda * pal.bits
+    {
+        let p: [i32; AREA] = std::array::from_fn(|i| pal.colors[pal.map[i] as usize] as i32);
+        code(&p, pal.bits, &mut best_cost);
     }
-    put_block_rect(recy, pw, y, x, n, n, &best.0);
-    let d = pixel_sse_rounded_block(source.plane, pw, y, x, &recy[y * pw + x..], pw, n, n);
-    let _ = best.1;
+    put_block_rect(recy, pw, y, x, n, n, best);
+    // Only 16x16 needs the partition metric. The caller scores all four
+    // 8x8 children together, using the original row-wise SSE reduction.
+    let d = if n == 16 {
+        pixel_sse_rounded_block(source.plane, pw, y, x, &recy[y * pw + x..], pw, n, n)
+    } else {
+        best_dist
+    };
     (d, best_rate)
 }
 
@@ -2142,14 +2395,28 @@ pub(super) fn choose_luma_64x64_partition(
     block: &LumaFrameBlock,
     grid: &LumaGridBlock,
     search: &LumaPartitionSearch<'_>,
-    mut chroma: Option<&mut ChromaProbe<'_>>,
+    chroma: Option<&mut ChromaProbe<'_>>,
 ) -> LumaPartitionDecision {
+    choose_luma_64x64_partition_cached(recy, source, block, grid, search, chroma, false).0
+}
+
+pub(super) fn choose_luma_64x64_partition_cached(
+    recy: &mut [f32],
+    source: &LumaSource<'_>,
+    block: &LumaFrameBlock,
+    grid: &LumaGridBlock,
+    search: &LumaPartitionSearch<'_>,
+    mut chroma: Option<&mut ChromaProbe<'_>>,
+    cache_whole: bool,
+) -> (LumaPartitionDecision, Option<CachedLumaSb>) {
     let quant = &search.quant;
     let pw = source.stride;
     // Flat split-signalling cost. With chroma priced the probe needs none (4:2:0:
     // 5 -> 0 bits is -0.43% SS2 luma-only, -1.26% with chroma); luma-only callers
     // keep 5 (0 bits costs 4:0:0 +0.83%).
     let split_bits = if chroma.is_some() { 0.0 } else { 5.0 };
+    // Full-resolution chroma probes never consume the cached 8x8 picks.
+    let save_dir8 = !chroma.as_deref().is_some_and(|c| c.full);
     let mut dir8 = [[0u32; 32]; 2];
     let mut saved = [0f32; 64 * 64];
     for (dst, src) in saved
@@ -2168,7 +2435,12 @@ pub(super) fn choose_luma_64x64_partition(
         }
     };
 
-    let (_, _, _, whole_rate) = encode_luma_sb(recy, source, block, quant, &search.sb);
+    let whole = search_luma_sb(recy, source, block, quant, &search.sb, cache_whole);
+    let whole_rate = whole.bits;
+    let cached = cache_whole.then(|| CachedLumaSb {
+        result: whole,
+        recon: helpers::copy_rect(recy, pw, block.y, block.x, 64, 64),
+    });
     let whole_sse = pixel_sse_rounded_block(
         source.plane,
         pw,
@@ -2180,14 +2452,40 @@ pub(super) fn choose_luma_64x64_partition(
         64,
     );
     restore(recy);
+    let mut scratch = ProbeScratch {
+        levels: Vec::with_capacity(1024),
+        ranked: Vec::with_capacity(3),
+        residual: [0.0; 1024],
+        reconstruction: [0.0; 1024],
+    };
+    let mut chroma_saved = [Vec::new(), Vec::new()];
+    let mut chroma32_recon = [Vec::new(), Vec::new()];
+    let mut chroma16_recon = [Vec::new(), Vec::new()];
+    let mut leaf16_recon = [0f32; 16 * 16];
+    let mut leaf32_recon = [0f32; 32 * 32];
     let (cy0, cx0) = (block.y / 2, block.x / 2);
-    let chroma_saved = chroma.as_deref().map(|c| c.save(cy0, cx0, 32));
     let (mut whole_sse, mut whole_rate) = (whole_sse, whole_rate);
+    let mut whole_quads = None;
     if let Some(c) = chroma.as_deref_mut() {
-        let (d, r) = c.code(cy0, cx0, 32, quant);
+        c.save(cy0, cx0, 32, &mut chroma_saved);
+        let (d, r) = if c.full {
+            // Whole-64 4:4:4 already codes the four 32x32 chroma TUs in
+            // split order. Keep their recon and costs until a split wins
+            // and can change a later TU's top or left DC references.
+            let mut quads = [(0.0, 0.0); 4];
+            let (mut d, mut r) = (0.0, 0.0);
+            for (i, cost) in quads.iter_mut().enumerate() {
+                *cost = c.code(cy0 + i / 2 * 16, cx0 + i % 2 * 16, 16, quant, &mut scratch);
+                d += cost.0;
+                r += cost.1;
+            }
+            whole_quads = Some(quads);
+            (d, r)
+        } else {
+            c.code(cy0, cx0, 32, quant, &mut scratch)
+        };
         whole_sse += d;
         whole_rate += r;
-        c.restore(cy0, cx0, 32, chroma_saved.as_ref().unwrap());
     }
 
     let mut split_rate = 0.0f32;
@@ -2201,22 +2499,9 @@ pub(super) fn choose_luma_64x64_partition(
         .into_iter()
         .enumerate()
     {
-        let mut child_saved = [0f32; 32 * 32];
-        for (dst, src) in child_saved
-            .as_chunks_mut::<32>()
-            .0
-            .iter_mut()
-            .zip(rect_rows(recy, pw, block.y + dy, block.x + dx, 32, 32))
-        {
-            dst.copy_from_slice(src);
-        }
-        let restore_child = |recy: &mut [f32]| {
-            for (dst, src) in rect_rows_mut(recy, pw, block.y + dy, block.x + dx, 32, 32)
-                .zip(child_saved.as_chunks::<32>().0.iter())
-            {
-                dst.copy_from_slice(src);
-            }
-        };
+        // The 16x16 and 8x8 probes read only top/left references and
+        // overwrite the parent in raster order. Save its candidate recon
+        // for a possible win, never the untouched interior it replaced.
         let leaf = LumaGridBlock {
             mi_cols: grid.mi_cols,
             mi_rows: grid.mi_rows,
@@ -2231,8 +2516,8 @@ pub(super) fn choose_luma_64x64_partition(
             frame_width: block.frame_width,
             frame_height: block.frame_height,
         });
-        let (tu, mode, _) = encode_luma_leaf_s32x32(recy, source, &leaf, quant, dir32, None);
-        let rate32 = coeff_tu_rate_proxy_f32(&tu);
+        let (levels, mode, _) = search_luma_leaf_s32x32(recy, source, &leaf, quant, dir32, None);
+        let rate32 = probe_rate32(&levels);
         let rate32 = rate32
             + if mode == palette::PAL_MODE {
                 let frame = (block.frame_width, block.frame_height);
@@ -2246,7 +2531,6 @@ pub(super) fn choose_luma_64x64_partition(
             };
         // Cache the 32x32 leaf reconstruction so the not-split branch can restore it
         // instead of re-encoding the identical leaf (rate32 already is its cost).
-        let mut leaf32_recon = [0f32; 32 * 32];
         for (dst, src) in leaf32_recon
             .as_chunks_mut::<32>()
             .0
@@ -2265,94 +2549,93 @@ pub(super) fn choose_luma_64x64_partition(
             32,
             32,
         );
-        restore_child(recy);
         let (ccy, ccx) = ((block.y + dy) / 2, (block.x + dx) / 2);
         let (mut sse32, mut rate32) = (sse32, rate32);
         let mut chroma32_sse = 0.0f32;
-        let mut chroma32_recon = None;
         if let Some(c) = chroma.as_deref_mut() {
-            let before = c.save(ccy, ccx, 16);
-            let (d, r) = c.code(ccy, ccx, 16, quant);
+            let (d, r) = if let Some(ref quads) = whole_quads {
+                quads[child]
+            } else {
+                c.code(ccy, ccx, 16, quant, &mut scratch)
+            };
             chroma32_sse = d;
             sse32 += d;
             rate32 += r;
-            chroma32_recon = Some(c.save(ccy, ccx, 16));
-            c.restore(ccy, ccx, 16, &before);
+            c.save(ccy, ccx, 16, &mut chroma32_recon);
         }
 
         let mut rate16 = 0.0;
         let mut chroma16_sse = 0.0f32;
         for (sy, sx) in [(0usize, 0usize), (0, 16), (16, 0), (16, 16)] {
             let (y, x) = (block.y + dy + sy, block.x + dx + sx);
-            let mut saved16 = [0f32; 256];
-            for (dst, src) in saved16
-                .as_chunks_mut::<16>()
-                .0
-                .iter_mut()
-                .zip(rect_rows(recy, pw, y, x, 16, 16))
-            {
-                dst.copy_from_slice(src);
-            }
-            let restore16 = |recy: &mut [f32]| {
-                for (dst, src) in
-                    rect_rows_mut(recy, pw, y, x, 16, 16).zip(saved16.as_chunks::<16>().0.iter())
-                {
-                    dst.copy_from_slice(src);
-                }
-            };
             let lambda16 = luma_mode_lambda(quant.rdoq_lambda, quant.qstep, quant.pixel_lambda);
-            let (sse16c, rate16c) = probe_square_luma(
+            let (sse16c, rate16c) = probe_square_luma::<256>(
                 recy,
                 source,
                 (block.frame_width, block.frame_height),
                 y,
                 x,
-                16,
                 search.basis16,
                 quant,
                 lambda16,
                 search.leaf_modes,
+                None,
+                &mut scratch,
             );
-            let rec: Vec<f32> = rect_rows(recy, pw, y, x, 16, 16)
-                .flatten()
-                .copied()
-                .collect();
             let mut candidate16_rate = rate16c;
             let mut candidate16_sse = sse16c;
-            restore16(recy);
             let (c16y, c16x) = (y / 2, x / 2);
-            let mut chroma16 = (0.0f32, None, None);
+            let mut chroma16 = 0.0f32;
             if let Some(c) = chroma.as_deref_mut() {
-                let before = c.save(c16y, c16x, 8);
-                let (d, r) = c.code(c16y, c16x, 8, quant);
+                let (d, r) = c.code(c16y, c16x, 8, quant, &mut scratch);
                 candidate16_rate += r;
-                chroma16 = (d, Some(c.save(c16y, c16x, 8)), Some(before));
-                c.restore(c16y, c16x, 8, chroma16.2.as_ref().unwrap());
+                chroma16 = d;
             }
-            candidate16_sse += chroma16.0;
+            candidate16_sse += chroma16;
 
             let index16 = ((dy + sy) / 16) * 4 + (dx + sx) / 16;
             let mut rate8 = 0.0;
             let mut chroma8_sse = 0.0f32;
-            if search.allow_8x8 {
-                let lambda8 = luma_mode_lambda(quant.rdoq_lambda, quant.qstep, quant.pixel_lambda);
+            let cost16 = crate::av2::rd::rd_cost(candidate16_sse, candidate16_rate, lambda16);
+            if !search.allow_8x8 || (!save_dir8 && cost16 <= 0.0) {
+                rate16 += candidate16_rate;
+                chroma16_sse += chroma16;
+                continue;
+            }
+            for (dst, row) in leaf16_recon
+                .as_chunks_mut::<16>()
+                .0
+                .iter_mut()
+                .zip(rect_rows(recy, pw, y, x, 16, 16))
+            {
+                dst.copy_from_slice(row);
+            }
+            if let Some(c) = chroma.as_deref() {
+                c.save(c16y, c16x, 8, &mut chroma16_recon);
+            }
+            'trial8: {
+                let lambda8 = lambda16;
                 for (ey, ex) in [(0usize, 0usize), (0, 8), (8, 0), (8, 8)] {
-                    PROBE_DIR8_LAST.with(|c| c.set(0));
-                    let (_, r8) = probe_square_luma(
+                    let i = ((y + ey - block.y) / 8) * 8 + (x + ex - block.x) / 8;
+                    let (_, r8) = probe_square_luma::<64>(
                         recy,
                         source,
                         (block.frame_width, block.frame_height),
                         y + ey,
                         x + ex,
-                        8,
                         search.basis8,
                         quant,
                         lambda8,
                         search.leaf_modes8,
+                        save_dir8.then_some(&mut dir8[i / 32][i % 32]),
+                        &mut scratch,
                     );
-                    let i = ((y + ey - block.y) / 8) * 8 + (x + ex - block.x) / 8;
-                    dir8[i / 32][i % 32] = PROBE_DIR8_LAST.with(|c| c.get());
                     rate8 += r8;
+                    // The 4:4:4 probe returns no 8x8 directional picks.
+                    // Once rate alone loses, restore the entire 16x16.
+                    if !save_dir8 && lambda8 * (rate8 + split_bits) >= cost16 {
+                        break 'trial8;
+                    }
                 }
                 let mut sse8 = pixel_sse_rounded_block(
                     source.plane,
@@ -2366,27 +2649,31 @@ pub(super) fn choose_luma_64x64_partition(
                 );
                 if let Some(c) = chroma.as_deref_mut() {
                     for (ey, ex) in [(0usize, 0usize), (0, 4), (4, 0), (4, 4)] {
-                        let (d, r) = c.code(c16y + ey, c16x + ex, 4, quant);
+                        // Remaining rate and distortion are nonnegative. On
+                        // ties the parent wins and replaces the entire region.
+                        let d = sse8 + chroma8_sse * search.split8_chroma_weight;
+                        if crate::av2::rd::rd_cost(d, rate8 + split_bits, lambda8) >= cost16 {
+                            break;
+                        }
+                        let (d, r) = c.code(c16y + ey, c16x + ex, 4, quant, &mut scratch);
                         chroma8_sse += d;
                         rate8 += r;
                     }
                 }
                 sse8 += chroma8_sse * search.split8_chroma_weight;
-                let lambda = luma_mode_lambda(quant.rdoq_lambda, quant.qstep, quant.pixel_lambda);
-                split16[index16] = crate::av2::rd::rd_cost(sse8, rate8 + split_bits, lambda)
-                    < crate::av2::rd::rd_cost(candidate16_sse, candidate16_rate, lambda);
+                split16[index16] =
+                    crate::av2::rd::rd_cost(sse8, rate8 + split_bits, lambda8) < cost16;
             }
             if split16[index16] {
                 rate16 += rate8 + split_bits;
                 chroma16_sse += chroma8_sse;
             } else {
-                restore16(recy);
-                put_block_rect(recy, pw, y, x, 16, 16, &rec);
+                put_block_rect(recy, pw, y, x, 16, 16, &leaf16_recon);
                 rate16 += candidate16_rate;
-                if let (Some(c), Some(rec16)) = (chroma.as_deref_mut(), chroma16.1.as_ref()) {
-                    c.restore(c16y, c16x, 8, rec16);
+                if let Some(c) = chroma.as_deref_mut() {
+                    c.restore(c16y, c16x, 8, &chroma16_recon);
                 }
-                chroma16_sse += chroma16.0;
+                chroma16_sse += chroma16;
             }
         }
         let sse16 = pixel_sse_rounded_block(
@@ -2404,14 +2691,15 @@ pub(super) fn choose_luma_64x64_partition(
             && crate::av2::rd::rd_cost(sse16, rate16 + split_bits, lambda)
                 < crate::av2::rd::rd_cost(sse32, rate32, lambda);
         if split32[child] {
+            whole_quads = None;
             split_rate += rate16 + split_bits;
             split_chroma_sse += chroma16_sse;
         } else {
             // Not split: restore the cached 32x32 leaf recon (no re-encode).
             put_block(recy, pw, block.y + dy, block.x + dx, 32, &leaf32_recon);
             split_rate += rate32;
-            if let (Some(c), Some(rec32)) = (chroma.as_deref_mut(), chroma32_recon.as_ref()) {
-                c.restore(ccy, ccx, 16, rec32);
+            if let Some(c) = chroma.as_deref_mut() {
+                c.restore(ccy, ccx, 16, &chroma32_recon);
             }
             split_chroma_sse += chroma32_sse;
         }
@@ -2431,18 +2719,19 @@ pub(super) fn choose_luma_64x64_partition(
             64,
         );
     restore(recy);
-    if let (Some(c), Some(saved)) = (chroma, chroma_saved.as_ref()) {
-        c.restore(cy0, cx0, 32, saved);
+    if let Some(c) = chroma {
+        c.restore(cy0, cx0, 32, &chroma_saved);
     }
 
     split_rate += split_bits;
     let lambda = luma_mode_lambda(quant.rdoq_lambda, quant.qstep, quant.pixel_lambda);
-    LumaPartitionDecision {
+    let decision = LumaPartitionDecision {
         split64: crate::av2::rd::rd_cost(split_sse, split_rate, lambda)
             < crate::av2::rd::rd_cost(whole_sse, whole_rate, lambda),
         split32,
         split16,
         dir8,
         ..Default::default()
-    }
+    };
+    (decision, if decision.split64 { None } else { cached })
 }

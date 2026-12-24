@@ -56,7 +56,7 @@ fn command() -> Command {
         (
             "cdef",
             None,
-            "Enable AV1 CDEF (always on at slow and extraslow)",
+            "Request AV1 CDEF search (automatic on slow and extraslow, adaptive on sharp artwork)",
         ),
         ("wiener", None, "Enable AV1 luma Wiener loop restoration"),
         ("no-exif", None, "Strip EXIF metadata"),

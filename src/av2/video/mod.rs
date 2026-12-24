@@ -1032,6 +1032,103 @@ mod tests {
         ));
     }
 
+    /// The whole-SB path (`chroma_split` off) must deblock its reference like the
+    /// decoder: per-SB qindex with AQ on, and skipped inter SBs as single units.
+    #[test]
+    fn whole_sb_deblocked_reference_is_byte_exact_vs_avmdec() {
+        let decoder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("avmdec");
+        if !decoder.is_file() {
+            return;
+        }
+        const W: usize = 256;
+        const H: usize = 128;
+        // Left half static, right half translating, bottom-right SB changing.
+        let frame = |n: usize| {
+            let luma = |x: usize, y: usize| {
+                let x = if x >= W / 2 { x + 2 * n } else { x };
+                let extra = if x >= 192 && y >= 64 { 17 * n } else { 0 };
+                let texture = if (x / 64 + y / 64) % 2 == 0 {
+                    ((x * 7 + y * 13) ^ (x * y / 5)) % 48
+                } else {
+                    (x + y) / 8
+                };
+                (60 + texture + extra) as u8
+            };
+            let chroma = |x: usize, y: usize| (100 + (x / 4 + y / 3 + n) % 40) as u8;
+            PlanarImage {
+                width: W,
+                height: H,
+                bit_depth: BitDepth::Eight,
+                planes: [
+                    (0..W * H).map(|i| luma(i % W, i / W)).collect(),
+                    (0..W * H / 4)
+                        .map(|i| chroma(i % (W / 2), i / (W / 2)))
+                        .collect(),
+                    (0..W * H / 4)
+                        .map(|i| chroma(i / (W / 2), i % (W / 2)))
+                        .collect(),
+                    Vec::new(),
+                ],
+            }
+        };
+        let mut failures = Vec::new();
+        for q in [120u8, 180, 230] {
+            for aq in [false, true] {
+                let cfg = Av2Encoder::new(q)
+                    .with_deblock(true)
+                    .with_cdef(false)
+                    .with_chroma_split(false)
+                    .with_aq(aq);
+                let mut enc = Av2VideoEncoder::new(cfg, ChromaFormat::Yuv420, 1);
+                enc.set_key_interval(30);
+                let mut stream = Vec::new();
+                let mut expected = Vec::new();
+                for n in 0..4 {
+                    let packet = enc.push_frame(&frame(n), &Cicp::srgb_ycbcr()).unwrap();
+                    stream.extend(packet.data);
+                    let reference = enc.state.references.last().unwrap();
+                    for (p, (w, h)) in [(W, H), (W / 2, H / 2), (W / 2, H / 2)]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        for row in reference.planes[p]
+                            .chunks_exact(reference.strides[p])
+                            .take(h)
+                        {
+                            expected.extend(row[..w].iter().map(|&v| v as u8));
+                        }
+                    }
+                }
+                let tag = format!("mt-video-whole-sb-{}-{q}-{aq}", std::process::id());
+                let input = std::env::temp_dir().join(format!("{tag}.obu"));
+                let output = std::env::temp_dir().join(format!("{tag}.yuv"));
+                std::fs::write(&input, &stream).unwrap();
+                let result = std::process::Command::new(&decoder)
+                    .args(["--codec=av2", "--rawvideo", "--output-bit-depth=8", "-o"])
+                    .arg(&output)
+                    .arg(&input)
+                    .output()
+                    .unwrap();
+                let decoded = std::fs::read(&output).unwrap_or_default();
+                let _ = std::fs::remove_file(input);
+                let _ = std::fs::remove_file(output);
+                let size = W * H * 3 / 2;
+                let per_frame: Vec<usize> = decoded
+                    .chunks(size)
+                    .zip(expected.chunks(size))
+                    .map(|(a, b)| a.iter().zip(b).filter(|(a, b)| a != b).count())
+                    .collect();
+                if !result.status.success()
+                    || decoded.len() != expected.len()
+                    || per_frame.iter().any(|&m| m > 0)
+                {
+                    failures.push(format!("q{q} aq={aq}: mismatches per frame {per_frame:?}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
     #[test]
     fn video_cdef_reference_is_byte_exact_vs_avmdec() {
         let decoder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("avmdec");

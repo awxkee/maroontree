@@ -28,6 +28,7 @@
  */
 #![allow(clippy::needless_range_loop)]
 
+use super::fdct::transpose_store;
 use crate::av2::itx::{
     ADST4_KERNEL, ADST8_KERNEL, ADST16_KERNEL, DCT8_KERNEL, DCT16_DENSE_KERNEL, DCT32_DENSE_KERNEL,
     DDT8_KERNEL, DDT16_KERNEL, DIM, FLIPADST4_KERNEL, FLIPADST16_KERNEL, TXSH,
@@ -59,74 +60,32 @@ fn sub(a: __m256i, b: __m256i) -> __m256i {
 #[inline]
 #[target_feature(enable = "avx2")]
 fn mul_n(a: __m256i, k: i32) -> __m256i {
-    if k == 0 {
-        zero()
-    } else {
-        _mm256_mullo_epi32(a, _mm256_set1_epi32(k))
-    }
+    _mm256_mullo_epi32(a, _mm256_set1_epi32(k))
 }
 
 #[inline]
 #[target_feature(enable = "avx2")]
 fn mul_add_n(acc: __m256i, x: __m256i, k: i32) -> __m256i {
-    if k == 0 { acc } else { add(acc, mul_n(x, k)) }
+    add(acc, mul_n(x, k))
 }
 
 #[inline]
 #[target_feature(enable = "avx2")]
-fn from_array(a: [i32; 8]) -> __m256i {
-    unsafe { _mm256_loadu_si256(a.as_ptr().cast::<__m256i>()) }
-}
-
-#[inline]
-#[target_feature(enable = "avx2")]
-fn to_array(v: __m256i) -> [i32; 8] {
-    let mut a = [0i32; 8];
-    unsafe { _mm256_storeu_si256(a.as_mut_ptr().cast::<__m256i>(), v) };
-    a
-}
-
-#[inline]
-#[target_feature(enable = "avx2")]
-fn load_row_lanes(tmp: &[i32], sw: usize, row: usize, x: usize, lanes: usize) -> __m256i {
-    debug_assert!(lanes == 4 || lanes == 8);
-    let mut a = [0i32; 8];
-    for lane in 0..lanes {
-        a[lane] = tmp[(row + lane) * sw + x];
-    }
-    from_array(a)
-}
-
-#[inline]
-#[target_feature(enable = "avx2")]
-fn store_row_lanes(tmp: &mut [i32], sw: usize, row: usize, x: usize, lanes: usize, v: __m256i) {
-    debug_assert!(lanes == 4 || lanes == 8);
-    let a = to_array(v);
-    for lane in 0..lanes {
-        tmp[(row + lane) * sw + x] = a[lane];
-    }
-}
-
-#[inline]
-#[target_feature(enable = "avx2")]
-fn load_col_lanes(row: &[i32], x: usize, lanes: usize) -> __m256i {
-    debug_assert!(lanes == 4 || lanes == 8);
+fn load_lanes(row: &[i32], x: usize, lanes: usize) -> __m256i {
     if lanes == 8 {
-        unsafe { _mm256_loadu_si256(row.as_ptr().add(x).cast::<__m256i>()) }
+        unsafe { _mm256_loadu_si256(row[x..x + 8].as_ptr().cast()) }
     } else {
-        _mm256_castsi128_si256(unsafe { _mm_loadu_si128(row[x..x + 4].as_ptr().cast()) })
+        _mm256_zextsi128_si256(unsafe { _mm_loadu_si128(row[x..x + 4].as_ptr().cast()) })
     }
 }
 
 #[inline]
 #[target_feature(enable = "avx2")]
-fn store_col_lanes(row: &mut [i32], x: usize, lanes: usize, v: __m256i) {
-    debug_assert!(lanes == 4 || lanes == 8);
+fn store_lanes(row: &mut [i32], x: usize, lanes: usize, v: __m256i) {
     if lanes == 8 {
-        unsafe { _mm256_storeu_si256(row.as_mut_ptr().add(x).cast::<__m256i>(), v) };
+        unsafe { _mm256_storeu_si256(row[x..x + 8].as_mut_ptr().cast(), v) };
     } else {
-        let a = to_array(v);
-        row[x..x + 4].copy_from_slice(&a[..4]);
+        unsafe { _mm_storeu_si128(row[x..x + 4].as_mut_ptr().cast(), _mm256_castsi256_si128(v)) };
     }
 }
 
@@ -162,51 +121,44 @@ fn dct4(c: &mut [__m256i]) {
 #[inline]
 #[target_feature(enable = "avx2")]
 fn dct8(c: &mut [__m256i]) {
-    debug_assert!(c.len() >= 8);
-    let mut even = [zero(); 8];
-    let mut odd = [zero(); 8];
-    for i in 0..4 {
-        even[i] = c[2 * i];
-        odd[i] = c[2 * i + 1];
-    }
-    dct4(&mut even[..4]);
-    for i in 0..4 {
-        let b = dot(&DCT8_KERNEL[i * 4..i * 4 + 4], &odd[..4]);
+    let c = c.first_chunk_mut::<8>().expect("dct8 needs len 8");
+    let mut even = [c[0], c[2], c[4], c[6]];
+    let odd = [c[1], c[3], c[5], c[7]];
+    dct4(&mut even);
+    for (i, row) in DCT8_KERNEL.as_chunks::<4>().0.iter().enumerate() {
+        let b = dot(row, &odd);
         c[i] = add(even[i], b);
         c[7 - i] = sub(even[i], b);
     }
 }
 
+// Accumulate independent outputs for each input coefficient. The kernel
+// weights for those outputs are contiguous in the dense inverse matrix.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn odd_projection<const N: usize, const WIDTH: usize>(
+    s: &[__m256i; WIDTH],
+    kernel: &[i8],
+    active: usize,
+) -> [__m256i; N] {
+    let step = WIDTH / (2 * N);
+    let mut sums = [zero(); N];
+    for j in (step..active).step_by(step * 2) {
+        let weights = &kernel[j * WIDTH..][..N];
+        for (acc, &weight) in sums.iter_mut().zip(weights) {
+            *acc = mul_add_n(*acc, s[j], weight as i32);
+        }
+    }
+    sums
+}
+
 #[inline]
 #[target_feature(enable = "avx2")]
 fn dct16(c: &mut [__m256i]) {
-    debug_assert!(c.len() >= 16);
-    let mut s = [zero(); 16];
-    s.copy_from_slice(&c[..16]);
+    let s = c.first_chunk::<16>().expect("dct16 needs len 16");
     let k = |j: usize, m: usize| DCT16_DENSE_KERNEL[j * 16 + m] as i32;
-
-    let mut b = [zero(); 8];
-    for m in 0..8 {
-        let mut acc = zero();
-        let mut j = 1;
-        while j < 16 {
-            acc = mul_add_n(acc, s[j], k(j, m));
-            j += 2;
-        }
-        b[m] = acc;
-    }
-
-    let mut d = [zero(); 4];
-    for m in 0..4 {
-        let mut acc = zero();
-        let mut j = 2;
-        while j < 16 {
-            acc = mul_add_n(acc, s[j], k(j, m));
-            j += 4;
-        }
-        d[m] = acc;
-    }
-
+    let b = odd_projection::<8, _>(s, &DCT16_DENSE_KERNEL, 16);
+    let d = odd_projection::<4, _>(s, &DCT16_DENSE_KERNEL, 16);
     let f = [
         mul_add_n(mul_n(s[4], k(4, 0)), s[12], k(12, 0)),
         mul_add_n(mul_n(s[4], k(4, 1)), s[12], k(12, 1)),
@@ -234,45 +186,19 @@ fn dct16(c: &mut [__m256i]) {
 #[inline]
 #[target_feature(enable = "avx2")]
 fn dct32(c: &mut [__m256i]) {
-    debug_assert!(c.len() >= 32);
-    let mut s = [zero(); 32];
-    s.copy_from_slice(&c[..32]);
+    let s = c.first_chunk::<32>().expect("dct32 needs len 32");
+    // A group is inactive only when every frequency in every lane is zero.
+    let Some(last) = s.as_chunks::<4>().0.iter().rposition(|&[a, b, c, d]| {
+        let any = _mm256_or_si256(_mm256_or_si256(a, b), _mm256_or_si256(c, d));
+        _mm256_testz_si256(any, any) == 0
+    }) else {
+        return;
+    };
+    let active = (last + 1) * 4;
     let k = |j: usize, m: usize| DCT32_DENSE_KERNEL[j * 32 + m] as i32;
-
-    let mut b = [zero(); 16];
-    for m in 0..16 {
-        let mut acc = zero();
-        let mut j = 1;
-        while j < 32 {
-            acc = mul_add_n(acc, s[j], k(j, m));
-            j += 2;
-        }
-        b[m] = acc;
-    }
-
-    let mut d = [zero(); 8];
-    for m in 0..8 {
-        let mut acc = zero();
-        let mut j = 2;
-        while j < 32 {
-            acc = mul_add_n(acc, s[j], k(j, m));
-            j += 4;
-        }
-        d[m] = acc;
-    }
-
-    let mut f = [zero(); 4];
-    for m in 0..4 {
-        f[m] = mul_add_n(
-            mul_add_n(
-                mul_add_n(mul_n(s[4], k(4, m)), s[12], k(12, m)),
-                s[20],
-                k(20, m),
-            ),
-            s[28],
-            k(28, m),
-        );
-    }
+    let b = odd_projection::<16, _>(s, &DCT32_DENSE_KERNEL, active);
+    let d = odd_projection::<8, _>(s, &DCT32_DENSE_KERNEL, active);
+    let f = odd_projection::<4, _>(s, &DCT32_DENSE_KERNEL, active);
     let h = [
         mul_add_n(mul_n(s[8], k(8, 0)), s[24], k(24, 0)),
         mul_add_n(mul_n(s[8], k(8, 1)), s[24], k(24, 1)),
@@ -453,10 +379,9 @@ pub(crate) fn inv_txfm_passes_avx2(
     let (s0, s1) = TXSH[tx];
     let (w, h) = (4 * tw, 4 * th);
     let is_rect2 = (lw + lh) & 1 != 0;
-    let coef_clip_min = -(1 << (bd + 7));
-    let coef_clip_max = (1 << (bd + 7)) - 1;
-    let row_clip_min = coef_clip_min;
-    let row_clip_max = coef_clip_max;
+    let lo = _mm256_set1_epi32(-(1 << (bd + 7)));
+    let hi = _mm256_set1_epi32((1 << (bd + 7)) - 1);
+    let clip = |v| _mm256_min_epi32(_mm256_max_epi32(v, lo), hi);
     let hor_ty = txtp & 7;
     let ver_ty = (txtp >> 5) & 7;
     let (sw, sh) = (w.min(32), h.min(32));
@@ -469,44 +394,45 @@ pub(crate) fn inv_txfm_passes_avx2(
     let coeff = &coeff[..area];
     let tmp = &mut tmp_arr[..area];
 
-    for (col, row) in tmp.chunks_exact_mut(sw).enumerate() {
-        for (slot, &v) in row.iter_mut().zip(coeff.iter().skip(col).step_by(sh)) {
-            let v = if is_rect2 { (v * 181 + 128) >> 8 } else { v };
-            *slot = v.clamp(coef_clip_min, coef_clip_max);
-        }
-    }
-
     let mut lanes = [zero(); 32];
     let row_lanes = lane_group(sh);
+    let rnd0 = _mm256_set1_epi32((1 << s0) >> 1);
+    let shift = _mm_cvtsi32_si128(s0);
     for row in (0..sh).step_by(row_lanes) {
-        for x in 0..sw {
-            lanes[x] = load_row_lanes(tmp, sw, row, x, row_lanes);
+        // Coefficients are column-major: adjacent values already supply
+        // four or eight independent horizontal transforms.
+        let group = &mut lanes[..sw];
+        for (lane, col) in group.iter_mut().zip(coeff.chunks_exact(sh)) {
+            let mut v = load_lanes(col, row, row_lanes);
+            if is_rect2 {
+                v = _mm256_srai_epi32::<8>(add(mul_n(v, 181), _mm256_set1_epi32(128)));
+            }
+            *lane = clip(v);
         }
-        assert!(
-            transform_1d(lw, hor_ty, &mut lanes[..sw]),
-            "invalid horizontal tx"
-        );
-        for x in 0..sw {
-            store_row_lanes(tmp, sw, row, x, row_lanes, lanes[x]);
+        assert!(transform_1d(lw, hor_ty, group), "invalid horizontal tx");
+        // Round and clip before transposing the tile into the column
+        // pass's layout, avoiding separate scalar scatter and clip passes.
+        for v in group.iter_mut() {
+            *v = clip(_mm256_sra_epi32(add(*v, rnd0), shift));
         }
-    }
-
-    let rnd0 = (1 << s0) >> 1;
-    for v in tmp.iter_mut() {
-        *v = ((*v + rnd0) >> s0).clamp(row_clip_min, row_clip_max);
+        if row_lanes == 8 {
+            transpose_store::<8>(tmp, row, group);
+        } else {
+            transpose_store::<4>(tmp, row, group);
+        }
     }
 
     let col_lanes = lane_group(sw);
     for x in (0..sw).step_by(col_lanes) {
         for (lane, row) in lanes[..sh].iter_mut().zip(tmp.chunks_exact(sw)) {
-            *lane = load_col_lanes(row, x, col_lanes);
+            *lane = load_lanes(row, x, col_lanes);
         }
         assert!(
             transform_1d(lh, ver_ty, &mut lanes[..sh]),
             "invalid vertical tx"
         );
         for (lane, row) in lanes[..sh].iter().zip(tmp.chunks_exact_mut(sw)) {
-            store_col_lanes(row, x, col_lanes, *lane);
+            store_lanes(row, x, col_lanes, *lane);
         }
     }
 

@@ -69,11 +69,11 @@ pub(crate) fn hq_rdoq_lambda(base_q_idx: u32) -> f32 {
 
 /// Zero trailing coefficients (scan order) whose unrounded magnitude `prm[k]` is below the
 /// EOB threshold `t`, stopping at the first kept coefficient. `lev`/`prm` are in scan order.
-fn rdoq_truncate_eob(lev: &mut [f32], prm: &[f32], t: f32) {
+pub(super) fn rdoq_truncate_eob(lev: &mut [f32], prm: &[f32], t: f32) {
     if t <= 0.0 {
         return;
     }
-    let mut k = lev.len().min(prm.len());
+    let mut k = crate::av2::helpers::active_levels(lev).len().min(prm.len());
     while k > 0 {
         k -= 1;
         if lev[k] == 0.0 {
@@ -352,7 +352,33 @@ impl Basis {
                     for (d, &v) in s.resid[..n].iter_mut().zip(resid) {
                         *d = v.fast_round() as i32;
                     }
-                    let nc = fdct_rect(&s.resid[..n], w, h, s.out.as_mut_slice());
+                    let input = &s.resid[..n];
+                    let v = input[0];
+                    // Screen content often predicts a block exactly, or up
+                    // to a constant offset. Test the actual rounded samples.
+                    let ch = h.min(32);
+                    if input[1] == v
+                        && input[n - 1] == v
+                        && input.iter().fold(0, |m, &x| m | (v ^ x)) == 0
+                        && scan.len() == cw * ch
+                        && scan[0] == 0
+                        && self.dz <= 0.5
+                        && q > 0
+                    {
+                        let dc = crate::av2::fdct::constant_dct_dc(v, w, h);
+                        let mut pr = dc as f32 * (factor / q as f32);
+                        if let Some(t) = crate::av2::qm::weights(cw, ch) {
+                            pr = pr * 32.0 / t[0] as f32;
+                        }
+                        lev.clear();
+                        prm.clear();
+                        lev.resize(scan.len(), 0.0);
+                        prm.resize(scan.len(), 0.0);
+                        lev[0] = crate::av2::fdct::quantized_level(pr, thresh, self.dz);
+                        prm[0] = pr.abs();
+                        return;
+                    }
+                    let nc = fdct_rect(input, w, h, s.out.as_mut_slice());
                     quantize_to_levels(&s.out[..nc], cw, q, factor, thresh, scan, self.dz, lev, prm)
                 })
             }
@@ -530,5 +556,49 @@ pub(crate) fn default_bases() -> Bases {
         c16x4: mk(Dct(16, 4)),
         c4x4: mk(Dct(4, 4)),
         c16x8: mk(Dct(16, 8)),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn constant_residual_matches_full_projection() {
+    use crate::av2::{fdct, qm, tables};
+    let _scope = qm::QmScope::new(4, 5);
+    let (mut lev, mut prm, mut expected, mut mag) = (vec![], vec![], vec![], vec![]);
+    for (w, h, scan) in [
+        (8, 8, tables::SCAN8X8.as_slice()),
+        (16, 32, &tables::SCAN16X32),
+        (64, 32, &tables::SCAN),
+        (64, 64, &tables::SCAN),
+    ] {
+        let mut basis = Basis::new();
+        basis.fwd = fdct::FwdKind::Dct(w, h);
+        basis.dz = 0.4;
+        let factor = (1 << (3 + fdct::dc_tx_scale(w, h))) as f32;
+        for value in [-91.5f32, -1.0, -0.35, 0.0, 33.5] {
+            let input = vec![value; w * h];
+            let rounded = vec![value.fast_round() as i32; w * h];
+            let mut coeff = [0; 1024];
+            let n = fdct::fdct_rect(&rounded, w, h, &mut coeff);
+            for threshold in [0.0, 2.0] {
+                basis
+                    .fwd_fast(&input, scan, threshold, &mut lev, &mut prm)
+                    .unwrap();
+                fdct::quantize_to_levels(
+                    &coeff[..n],
+                    w.min(32),
+                    basis.qstep,
+                    factor,
+                    threshold,
+                    scan,
+                    basis.dz,
+                    &mut expected,
+                    &mut mag,
+                );
+                for (a, b) in lev.iter().chain(&prm).zip(expected.iter().chain(&mag)) {
+                    assert_eq!(a.to_bits(), b.to_bits(), "{w}x{h} residual {value}");
+                }
+            }
+        }
     }
 }

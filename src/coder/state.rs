@@ -67,6 +67,15 @@ impl Chroma {
     fn sub_y(self) -> usize {
         usize::from(self == Chroma::I420)
     }
+
+    /// Odd displacement vectors need every luma position in the index.
+    fn ibc_index_sub(self) -> (usize, usize) {
+        if crate::tuning::get().ibc_odd_dv {
+            (0, 0)
+        } else {
+            (self.sub_x(), self.sub_y())
+        }
+    }
 }
 
 /// Immutable per-tile configuration: geometry, chroma format, source planes and
@@ -94,6 +103,8 @@ struct TileCfg<'a> {
     /// leaves, a wider palette refine budget. Photos never pass it, so they
     /// keep the photo-tuned palette Behavior bit-for-bit.
     screen_frame: bool,
+    /// Luma has sharp contours against smooth fields (including shaded art).
+    sparse_edges: bool,
     /// Tile-local (column, row) ends in 4x4 units of dav1d's refmvs scan
     /// window: the tile, clipped to the DISPLAY frame (`iw4 = (w + 3) >> 2`,
     /// not the 8-aligned coded width).
@@ -133,6 +144,12 @@ struct TileCfg<'a> {
 }
 
 impl TileCfg<'_> {
+    /// Screen frames already have palette-aware partitions and copy trials.
+    #[inline]
+    fn refine_edges(&self) -> bool {
+        self.sparse_edges && !self.screen_frame && !self.allow_intrabc
+    }
+
     #[inline]
     fn is_420(&self) -> bool {
         self.chroma == Chroma::I420
@@ -257,8 +274,7 @@ struct RateModel {
     /// CDFs ([size-2][5 map ctx][8 symbols]): the index-map rate walk touches
     /// one entry per map cell, and the triple-Vec `cdf_cost` pointer chase was
     /// the walk's hottest load. Values are exactly `cdf_cost(..)`, so sums are
-    /// bit-identical. Decision CDFs are immutable per tile (the same
-    /// assumption `pal_est_cache` already relies on).
+    /// bit-identical. The map CDFs are pinned for the tile.
     #[allow(clippy::type_complexity)]
     pal_y_cost: std::cell::RefCell<Option<Box<[[[f32; 8]; 5]; 7]>>>,
     /// `palette_uv_color` counterpart of `pal_y_cost` (UV map Viterbi).
@@ -273,7 +289,7 @@ struct RateModel {
     /// Coefficient token cost tables of `dec_cdfs` (see
     /// `crate::rate::CoefCostTables`), built lazily and dropped on every
     /// decision-snapshot switch.
-    coef_cost: std::cell::RefCell<Option<Box<crate::rate::CoefCostTables>>>,
+    coef_cost: std::cell::OnceCell<crate::rate::CoefCostTables>,
     /// Immutable CDF snapshot used by decision-side rate estimates (RDOQ
     /// trellis, filter-intra / angle-delta mode costs). Starts at the frame
     /// prior and may switch once to the deterministic pilot-trained snapshot.
@@ -287,6 +303,16 @@ struct RateModel {
     trial_cost: std::cell::RefCell<Option<Vec<Vec<u16>>>>,
 }
 
+/// DC partition scores are shared by both passes of the chroma proxy.
+/// Keep separate U/V costs for zero-alpha CfL and the 64x64 parent.
+#[derive(Clone, Copy)]
+struct ChromaProxy {
+    preds: [i32; 2],
+    planes: [f32; 2],
+    dc: f32,
+    refined: Option<f32>,
+}
+
 /// Decision memos. Interior-mutable so `&self` decision paths can fill them;
 /// the epoch-stamped ones are invalidated by `emit_epoch`.
 struct Memo {
@@ -294,22 +320,21 @@ struct Memo {
     /// LOCAL masking reference (see `perceptual_rd_scale`). Blocks are coded
     /// in SB order so a single slot hits almost always. Key is (sb_x, sb_y).
     sb_act_cache: std::cell::Cell<(u32, u32, f32)>,
+    /// Consecutive luma, chroma and transform trials share a source block.
+    rd_scale: std::cell::Cell<(usize, usize, usize, f32)>,
     /// Per-block memo of the IntraBC match search (`find_intrabc`).
     ibc_match_cache: std::cell::RefCell<HashMap<u64, IbcMatches>>,
-    /// Memo for the partition proxy's palette candidate (rd_cost_square):
-    /// keyed by packed (px, py, dim). The bottom-up partition search re-prices
-    /// the same square up to ~3x; the palette candidate (histogram + weighted
-    /// k-means + map + distortion) is the costliest per-call piece, and its
-    /// inputs (source, quant, decision CDFs) are immutable per tile.
-    pal_est_cache: std::cell::RefCell<HashMap<u64, [(f32, f32); 3]>>,
-    /// Screen estimates additionally depend on neighbor palettes/modes and
-    /// lambda. Keep their context separate so photo cache entries stay small.
+    /// Optimal unsnapped centers depend only on the source rectangle. Unlike
+    /// palette rate estimates, these survive any neighbor or lambda change.
+    palette_centers: std::cell::RefCell<HashMap<(usize, usize, usize, usize), PaletteCenterSets>>,
+    /// Palette estimates depend on the current neighbors and lambda for
+    /// every frame where the partition search considers palettes.
     #[allow(clippy::type_complexity)]
-    screen_pal_est_cache:
+    pal_est_cache:
         std::cell::RefCell<HashMap<u64, (PaletteEstimateContext, [(f32, f32); 3])>>,
     /// Exact, epoch-stamped memo for derived chroma block RD costs shared by
     /// multiple partition families under the same perceptual multiplier.
-    chroma_rd_cache: std::cell::RefCell<HashMap<u128, (u64, f32)>>,
+    chroma_rd_cache: std::cell::RefCell<HashMap<u128, (u64, ChromaProxy)>>,
     /// Memo for the full 16-level partition decision (`rd_choice_16`): the
     /// bottom-up pricing evaluates each 16-block up to ~3x (64-level refine,
     /// 32-level SPLIT leg, then decode_sb's own descend). Epoch stamping keeps
@@ -332,6 +357,10 @@ struct SbRun {
     trial_enc: Option<OdEcEncoder>,
     /// Slot-tagged CDF copy the trial legs key their tokens by.
     trial_cdfs: Option<Box<Cdfs>>,
+    /// Each active trial holds at most two snapshots outside the pool.
+    /// Box the large contexts so a pop only moves one pointer.
+    #[allow(clippy::vec_box)]
+    snapshots: Vec<Box<CodingCtx>>,
 }
 
 /// Per-tile lossy encoder state, grouped by lifetime and mutability.
@@ -571,23 +600,27 @@ struct Rect64Coded {
     uv: [SBuf<[i32; 4096]>; 2],
 }
 
-/// Search result of a 16x8 / 8x16 leaf at 4:2:0, for its emitter.
-struct Rect16Pick420 {
-    block_skip: bool,
-    split: bool,
+/// A rectangular leaf's final luma decision. The same reconstruction serves
+/// the partition gate, chroma-from-luma and the next leaf's prediction.
+struct Rect16Luma {
     y_mode: usize,
     y_delta: i32,
-    use_cfl: bool,
-    uv_delta_rect: i32,
-    chosen_uv: usize,
-    cfl_alpha: [i32; 2],
     rpal: Option<LossyLumaPalette>,
     rfi: Option<FilterIntraMode>,
     split_cf: [[i32; 64]; 2],
     ltxtp: usize,
     lcf: [i32; 128],
     tx_mode: usize,
-    lpred_arr: [i32; 128],
+    recon: [u16; 128],
+}
+
+/// Search result of a 16x8 / 8x16 leaf at 4:2:0, for its emitter.
+struct Rect16Pick420 {
+    luma: Rect16Luma,
+    use_cfl: bool,
+    uv_delta_rect: i32,
+    chosen_uv: usize,
+    cfl_alpha: [i32; 2],
     ccf: [[i32; 32]; 2],
     uv_tx: ChromaTx,
     cfl_px: [[i32; 32]; 2],
@@ -613,20 +646,10 @@ struct Strip16Pick {
 
 /// Search result of one 8x16 half of a 16x16 VERT partition (4:4:4), for its emitter.
 struct Rect16PickV444 {
-    block_skip: bool,
-    split: bool,
-    y_mode: usize,
+    luma: Rect16Luma,
     yctx: usize,
-    y_delta: i32,
     chosen_uv: usize,
     cfl_opt: Option<[i32; 2]>,
-    rpal: Option<LossyLumaPalette>,
-    rfi: Option<FilterIntraMode>,
-    split_cf: [[i32; 64]; 2],
-    ltxtp: usize,
-    lcf: [i32; 128],
-    tx_mode: usize,
-    lpred_arr: [i32; 128],
     ccf: [[i32; 128]; 2],
     uv_pred: Option<[[i32; 128]; 2]>,
     use_cfl: bool,
@@ -636,20 +659,10 @@ struct Rect16PickV444 {
 
 /// Search result of one 16x8 half of a 16x16 HORZ partition (4:2:2), for its emitter.
 struct Rect16PickH422 {
-    block_skip: bool,
-    split: bool,
-    y_mode: usize,
+    luma: Rect16Luma,
     yctx: usize,
-    y_delta: i32,
     use_cfl: bool,
     cfl_alpha: [i32; 2],
-    rpal: Option<LossyLumaPalette>,
-    rfi: Option<FilterIntraMode>,
-    split_cf: [[i32; 64]; 2],
-    ltxtp: usize,
-    lcf: [i32; 128],
-    tx_mode: usize,
-    lpred_arr: [i32; 128],
     cbx4: usize,
     cby4: usize,
     ccf: [[i32; 64]; 2],
@@ -661,20 +674,10 @@ struct Rect16PickH422 {
 
 /// Search result of one 16x8 half of a 16x16 HORZ partition (4:4:4), for its emitter.
 struct Rect16PickH444 {
-    block_skip: bool,
-    split: bool,
-    y_mode: usize,
+    luma: Rect16Luma,
     yctx: usize,
-    y_delta: i32,
     chosen_uv: usize,
     cfl_opt: Option<[i32; 2]>,
-    rpal: Option<LossyLumaPalette>,
-    rfi: Option<FilterIntraMode>,
-    split_cf: [[i32; 64]; 2],
-    ltxtp: usize,
-    lcf: [i32; 128],
-    tx_mode: usize,
-    lpred_arr: [i32; 128],
     ccf: [[i32; 128]; 2],
     uv_pred: Option<[[i32; 128]; 2]>,
     use_cfl: bool,

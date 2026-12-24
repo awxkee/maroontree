@@ -57,22 +57,15 @@ const MHCCP_MIN_REF_VAR: f64 = 64.0;
 /// L-shaped `above`/`left` border of `l`, matching the sample set
 /// [`mhccp::derive_params`] accumulates (interior `1..ref-1`, excluding the
 /// block body `i >= left && j >= above`).
-fn mhccp_ref_luma_variance(l: &mhccp::MhccpRefBuf, above: usize, left: usize) -> f64 {
-    let stride = mhccp::MHCCP_REF_STRIDE;
+fn mhccp_ref_luma_variance(l: &mhccp::MhccpRefBuf) -> f64 {
     let mut sum = 0.0f64;
     let mut sum2 = 0.0f64;
     let mut n = 0.0f64;
-    for j in 1..l.ref_height.saturating_sub(1) {
-        for i in 1..l.ref_width.saturating_sub(1) {
-            if i >= left && j >= above {
-                continue;
-            }
-            // Q3 luma -> Q0, matching the `>> 3` the derivation applies.
-            let v = (l.data[j * stride + i] >> 3) as f64;
-            sum += v;
-            sum2 += v * v;
-            n += 1.0;
-        }
+    for (i, j) in l.fit_positions() {
+        let v = l.data[j * l.ref_width + i] as f64;
+        sum += v;
+        sum2 += v * v;
+        n += 1.0;
     }
     if n < 1.0 {
         return f64::INFINITY;
@@ -236,6 +229,9 @@ pub(crate) fn compute_ac(recon_q3: &[i32], w: usize, h: usize) -> (Vec<i32>, i32
 /// CfL prediction: `chroma_dc + scaled_luma(alpha_q3, ac)`, clipped to bit depth.
 pub(crate) fn cfl_predict(dc: i32, ac: &[i32], alpha_q3: i32, bitdepth: i32) -> Vec<i32> {
     let maxv = (1i32 << bitdepth) - 1;
+    if alpha_q3 == 0 {
+        return vec![dc.clamp(0, maxv); ac.len()];
+    }
     ac.iter()
         .map(|&a| (dc + scaled_luma_q0_i32(alpha_q3, a)).clamp(0, maxv))
         .collect()
@@ -337,6 +333,117 @@ pub(crate) struct MhccpDecision {
     pub(crate) size_group: u8,
 }
 
+type CflPairSseFn = unsafe fn(&[i32], &[i32], &[i32], i32, [i32; 2], i32) -> [[f32; 2]; 2];
+
+#[inline]
+fn resolve_cfl_pair_sse() -> Option<CflPairSseFn> {
+    #[cfg(all(target_arch = "aarch64", feature = "neon"))]
+    {
+        Some(crate::av2::neon::cfl_pair_sse_neon)
+    }
+    #[cfg(all(target_arch = "x86_64", feature = "avx"))]
+    if std::is_x86_feature_detected!("avx2") {
+        return Some(crate::av2::avx::cfl_pair_sse_avx2);
+    }
+    #[cfg(not(all(target_arch = "aarch64", feature = "neon")))]
+    None
+}
+
+fn pick_alpha_pair(
+    u: &[i32],
+    v: &[i32],
+    ac: &[i32],
+    du: i32,
+    dv: i32,
+    bd: i32,
+) -> [(u8, u8, f32); 2] {
+    if ac.len().is_multiple_of(8)
+        && bd <= 12
+        && let Some(score_pair) = resolve_cfl_pair_sse()
+    {
+        let max = (1 << bd) - 1;
+        let mut scores = [[[0.; CFL_ALPHABET_SIZE as usize]; 2]; 2];
+        for mag in 0..CFL_ALPHABET_SIZE {
+            // SAFETY: the resolver selects a supported backend.
+            let both = unsafe { score_pair(u, v, ac, idx_to_alpha_q3(2, mag), [du, dv], max) };
+            for plane in 0..2 {
+                for sign in 0..2 {
+                    scores[plane][sign][mag as usize] = both[plane][sign];
+                }
+            }
+        }
+        // Resolve ties in the same order as pick_alpha_plane, including
+        // the f32 conversion of each complete integer sum before comparing.
+        return std::array::from_fn(|i| {
+            let mut best = (0, 0, cfl_sse_i32([u, v][i], ac, 0, [du, dv][i], max));
+            for (s, by_mag) in scores[i].iter().enumerate() {
+                for (m, &cost) in by_mag.iter().enumerate() {
+                    if cost < best.2 {
+                        best = (s as u8 + 1, m as u8, cost);
+                    }
+                }
+            }
+            best
+        });
+    }
+    [
+        pick_alpha_plane(u, du, ac, bd),
+        pick_alpha_plane(v, dv, ac, bd),
+    ]
+}
+
+#[test]
+fn paired_alpha_preserves_scores_and_ties() {
+    if resolve_cfl_pair_sse().is_none() {
+        return;
+    }
+    for bd in [8, 10, 12] {
+        let max = (1 << bd) - 1;
+        for n in [16, 64, 256, 1024, 4096] {
+            let u: Vec<_> = (0..n).map(|x| (x * 113) & max).collect();
+            let v: Vec<_> = (0..n).map(|x| max - ((x * 199) & max)).collect();
+            for dc in [0, max / 2, max] {
+                let ac: Vec<_> = (0..n).map(|x| ((x * 71) % (max * 16)) - max * 8).collect();
+                for a in [&ac, &vec![0; n as usize]] {
+                    assert_eq!(
+                        pick_alpha_pair(&u, &v, a, dc, max - dc, bd),
+                        [
+                            pick_alpha_plane(&u, dc, a, bd),
+                            pick_alpha_plane(&v, max - dc, a, bd)
+                        ]
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn paired_alpha_rounding_and_clipping() {
+    let Some(score_pair) = resolve_cfl_pair_sse() else {
+        return;
+    };
+    for bd in [8, 10, 12] {
+        let max = (1 << bd) - 1;
+        let u = [max, 0, 1, 0, max, max, 1, max - 1];
+        let v = [0, max, 0, 1, max - 1, 1, max, 0];
+        let ac = [-max * 8, -32, -16, -4, 4, 16, 32, max * 8];
+        for mag in 0..CFL_ALPHABET_SIZE {
+            let alpha = idx_to_alpha_q3(2, mag);
+            for dc in [[0, max], [max / 2, max / 2], [max, 0]] {
+                // SAFETY: the resolver selects a supported backend.
+                let scores = unsafe { score_pair(&u, &v, &ac, alpha, dc, max) };
+                for (i, src) in [&u, &v].into_iter().enumerate() {
+                    assert_eq!(
+                        scores[i],
+                        [-alpha, alpha].map(|a| cfl_sse_i32(src, &ac, a, dc[i], max))
+                    );
+                }
+            }
+        }
+    }
+}
+
 pub(crate) fn cfl_candidate(
     src_u: &[i32],
     src_v: &[i32],
@@ -345,8 +452,13 @@ pub(crate) fn cfl_candidate(
     dc_v: i32,
     bitdepth: i32,
 ) -> Option<CflChoice> {
-    let (sign_u, mag_u, _) = pick_alpha_plane(src_u, dc_u, ac, bitdepth);
-    let (sign_v, mag_v, _) = pick_alpha_plane(src_v, dc_v, ac, bitdepth);
+    // Even the largest slope (8/64 in Q3 units) rounds to zero
+    // throughout this block. Both planes keep the initial DC on ties.
+    if ac.iter().all(|&a| a.unsigned_abs() < 4) {
+        return None;
+    }
+    let [(sign_u, mag_u, _), (sign_v, mag_v, _)] =
+        pick_alpha_pair(src_u, src_v, ac, dc_u, dc_v, bitdepth);
     if sign_u == 0 && sign_v == 0 {
         return None;
     }
@@ -538,7 +650,7 @@ pub(crate) struct MhccpCtx<'a> {
     pub(crate) coded: &'a [u8],
 }
 
-/// Build the AVM-layout luma (Q3) reference buffer for a chroma block, matching
+/// Build the downsampled luma (Q0) reference buffer for a chroma block, matching
 /// `mhccp_implicit_fetch_neighbor_luma` with the default box downsample filter
 /// (`cfl_ds_filter_index = 0`). `width`/`height` are the chroma-block (tx) dims;
 /// `above_lines`/`left_lines` the causal-line counts in chroma samples.
@@ -553,15 +665,7 @@ fn build_luma_ref(
 ) -> mhccp::MhccpRefBuf {
     let ref_width = left + width + tr_ext;
     let ref_height = above + height + bl_ext;
-    let mut buf = mhccp::MhccpRefBuf::new(
-        ref_width,
-        ref_height,
-        above,
-        left,
-        width,
-        height,
-        ctx.is_top_sb_boundary,
-    );
+    let mut data = vec![0i32; ref_width * ref_height];
     let sx = ctx.ssx as usize;
     let sy = ctx.ssy as usize;
     // Luma coordinate of the reference buffer's top-left (buffer (0,0) maps to
@@ -584,105 +688,58 @@ fn build_luma_ref(
     // `h = j<<sy` is inside that above region.
     let above_luma = (above as i32) << sy;
     let line1_luma = ((mhccp::LINE_NUM as i32) + 1) << (sy as i32);
-    for j in 0..ref_height {
-        for i in 0..ref_width {
-            // luma top-left sample for this chroma ref position
-            let ly = ly0 + ((j as i32) << sy);
+    for (j, row) in data.chunks_exact_mut(ref_width).enumerate() {
+        // Extension samples are used only in the top and left border.
+        let end = if j < above {
+            ref_width
+        } else if j < above + height {
+            left + width
+        } else {
+            left
+        };
+        let h = (j as i32) << sy;
+        let ly = ly0 + h;
+        let (cent_off, bot_off) =
+            if above_luma == line1_luma && ctx.is_top_sb_boundary && h < above_luma {
+                (line1_luma - (h + 1), line1_luma - (h + 2))
+            } else {
+                (0, 0)
+            };
+        let row = &mut row[..end];
+        if !ctx.ssx && !ctx.ssy && lx0 >= 0 && lx0 + end as i32 <= bound_width {
+            let y = (ly + cent_off).clamp(0, bound_height - 1);
+            let start = y as usize * ctx.pw + lx0 as usize;
+            for (dst, &src) in row.iter_mut().zip(&ctx.recy[start..start + end]) {
+                *dst = src.fast_round() as i32;
+            }
+            continue;
+        }
+        for (i, dst) in row.iter_mut().enumerate() {
             let lx = lx0 + ((i as i32) << sx);
-            let h = (j as i32) << sy; // luma row within the reference region
-            let (cent_off, bot_off) =
-                if above_luma == line1_luma && ctx.is_top_sb_boundary && h < above_luma {
-                    (line1_luma - (h + 1), line1_luma - (h + 2))
-                } else {
-                    (0, 0)
-                };
-            let q3 = match (ctx.ssx, ctx.ssy) {
+            // Every consumer truncates AVM's Q3 result to Q0 with >> 3.
+            *dst = match (ctx.ssx, ctx.ssy) {
                 (true, true) => {
                     (lp(ly + cent_off, lx)
                         + lp(ly + cent_off, lx + 1)
                         + lp(ly + 1 + bot_off, lx)
                         + lp(ly + 1 + bot_off, lx + 1))
-                        << 1
+                        >> 2
                 }
-                (true, false) => (lp(ly + cent_off, lx) + lp(ly + cent_off, lx + 1)) << 2,
-                (false, false) => lp(ly + cent_off, lx) << 3,
+                (true, false) => (lp(ly + cent_off, lx) + lp(ly + cent_off, lx + 1)) >> 1,
+                (false, false) => lp(ly + cent_off, lx),
                 _ => unreachable!(),
             };
-            buf.set(i, j, q3);
         }
     }
-    buf
-}
-
-/// Plane bounds, block geometry and causal extensions for one MHCCP chroma
-/// reference buffer.
-#[derive(Clone, Copy)]
-struct ChromaRefSpec {
-    stride: usize,
-    bound_width: usize,
-    bound_height: usize,
-    y: usize,
-    x: usize,
-    width: usize,
-    height: usize,
-    above: usize,
-    left: usize,
-    top_right_extension: usize,
-    bottom_left_extension: usize,
-    is_top_sb: bool,
-}
-
-fn build_chroma_ref(rec: &[f32], spec: &ChromaRefSpec) -> mhccp::MhccpRefBuf {
-    let ChromaRefSpec {
-        stride: pcw,
-        bound_width,
-        bound_height,
-        y: cy,
-        x: cx,
+    mhccp::MhccpRefBuf {
+        data,
+        ref_width,
+        ref_height,
+        above_lines: above,
+        left_lines: left,
         width,
         height,
-        above,
-        left,
-        top_right_extension: tr_ext,
-        bottom_left_extension: bl_ext,
-        is_top_sb,
-    } = *spec;
-    let ref_width = left + width + tr_ext;
-    let ref_height = above + height + bl_ext;
-    let mut buf =
-        mhccp::MhccpRefBuf::new(ref_width, ref_height, above, left, width, height, is_top_sb);
-    let stride = pcw as i32;
-    let plane_height = rec.len() / pcw;
-    let bound_width = bound_width.min(pcw).max(1) as i32;
-    let bound_height = bound_height.min(plane_height).max(1) as i32;
-    let cp = |y: i32, x: i32| -> i32 {
-        let yy = y.clamp(0, bound_height - 1);
-        let xx = x.clamp(0, bound_width - 1);
-        rec[(yy * stride + xx) as usize].round() as i32
-    };
-    // buffer (0,0) maps to chroma (cx-left, cy-above)
-    let x0 = cx as i32 - left as i32;
-    let y0 = cy as i32 - above as i32;
-    let line_num1 = mhccp::LINE_NUM as i32 + 1;
-    for j in 0..ref_height as i32 {
-        for i in 0..ref_width as i32 {
-            let mut ref_h = 0i32;
-            let mut ref_w = 0i32;
-            if above as i32 == line_num1 {
-                if is_top_sb && j < above as i32 {
-                    ref_h = line_num1 - (j + 1);
-                } else if j == 0 {
-                    ref_h = 1;
-                }
-            }
-            if left as i32 == line_num1 && i == 0 {
-                ref_w = 1;
-            }
-            let v = cp(y0 + j + ref_h, x0 + i + ref_w);
-            buf.set(i as usize, j as usize, v);
-        }
     }
-    buf
 }
 
 /// Transform, quantizer and distortion-rate state shared by chroma mode trials.
@@ -941,23 +998,20 @@ pub(crate) struct MhccpDecisionInput<'a> {
 }
 
 pub(crate) fn mhccp_decide(ctx: &MhccpCtx, input: &MhccpDecisionInput<'_>) -> Option<CflChoice> {
-    let MhccpDecisionInput {
-        source_u: src_u,
-        source_v: src_v,
-        width: cw,
-        height: ch,
-        rd,
-        scan,
-        baseline_j,
-    } = *input;
-    let ChromaRdSpec {
-        basis: chroma,
-        qstep,
-        lambda,
-        bit_depth: bd,
-    } = rd;
-    let n = cw * ch;
+    let refs = mhccp_references(ctx, input.width, input.height)?;
+    mhccp_decide_with_refs(ctx, input, refs, &mut MhccpScratch::default())
+}
 
+/// Reused by both planes of the DC baseline and all three MHCCP directions.
+#[derive(Default)]
+pub(crate) struct MhccpScratch {
+    residual: Vec<f32>,
+    levels: Vec<f32>,
+    recon: Vec<f32>,
+    predictors: [Vec<i32>; 2],
+}
+
+fn mhccp_references(ctx: &MhccpCtx, cw: usize, ch: usize) -> Option<mhccp::MhccpRefBuf> {
     // avm above_lines/left_lines: (LINE_NUM+1) chroma lines when the neighbor is
     // available (interior blocks). At the top-of-superblock boundary avm uses the
     // same count but with a one-line padding offset handled inside the builders.
@@ -1050,161 +1104,142 @@ pub(crate) fn mhccp_decide(ctx: &MhccpCtx, input: &MhccpDecisionInput<'_>) -> Op
     } else {
         0
     };
-    let mut luma_ref = build_luma_ref(ctx, cw, ch, above, left, tr_ext, bl_ext);
-    let mut cref_u = build_chroma_ref(
-        ctx.recu,
-        &ChromaRefSpec {
-            stride: ctx.pcw,
-            bound_width: ctx.bounds.chroma_width,
-            bound_height: ctx.bounds.chroma_height,
-            y: ctx.cy,
-            x: ctx.cx,
-            width: cw,
-            height: ch,
-            above,
-            left,
-            top_right_extension: tr_ext,
-            bottom_left_extension: bl_ext,
-            is_top_sb: ctx.is_top_sb_boundary,
-        },
-    );
-    let mut cref_v = build_chroma_ref(
-        ctx.recv,
-        &ChromaRefSpec {
-            stride: ctx.pcw,
-            bound_width: ctx.bounds.chroma_width,
-            bound_height: ctx.bounds.chroma_height,
-            y: ctx.cy,
-            x: ctx.cx,
-            width: cw,
-            height: ch,
-            above,
-            left,
-            top_right_extension: tr_ext,
-            bottom_left_extension: bl_ext,
-            is_top_sb: ctx.is_top_sb_boundary,
-        },
-    );
-    // AVM `mhccp_implicit_fetch_neighbor_luma`: a block reaching the tile's coded
-    // extent clips the reference window there (`ref_width = mi_col_end - tx_col +
-    // left_lines`), so the parameter fit only sees in-tile above/left samples. The
-    // buffers keep the block's own luma for prediction. AVM measures this in luma
-    // px, which equals chroma px only at 4:4:4 (the subsampled sweeps are exact).
-    if !ctx.ssx && !ctx.ssy {
-        let lim_w = left + ctx.bounds.chroma_width.saturating_sub(ctx.cx);
-        let lim_h = above + ctx.bounds.chroma_height.saturating_sub(ctx.cy);
-        for buf in [&mut luma_ref, &mut cref_u, &mut cref_v] {
-            buf.ref_width = buf.ref_width.min(lim_w);
-            buf.ref_height = buf.ref_height.min(lim_h);
-        }
-    }
-
-    // filter_dir signaling cost (3-ary) + mhccp switch (1 bit), approximated in
-    // bits from the default CDFs; the classic alpha/index bits saved are folded
-    // into `baseline_j`'s incumbent already, so here we only add MHCCP's own.
-    let switch_bits = 1.0_f32;
-
+    // The block is inside the coded plane and each extension is limited to
+    // the remaining tile room, including at the right/bottom edges of 4:4:4.
+    let luma_ref = build_luma_ref(ctx, cw, ch, above, left, tr_ext, bl_ext);
     // Numerical-stability guard: skip MHCCP entirely on low-variance reference
     // regions, where the cross-component least-squares is near-singular and the
     // encoder's f32-derived filter diverges from the decoder's integer-derived
     // one (see [`MHCCP_MIN_REF_VAR`]). Measured on the luma reference the
     // decoder also sees, so the encoder's skip keeps the decoder from ever
     // deriving the exploded filter.
-    if mhccp_ref_luma_variance(&luma_ref, above, left) < MHCCP_MIN_REF_VAR {
+    if mhccp_ref_luma_variance(&luma_ref) < MHCCP_MIN_REF_VAR {
         return None;
     }
 
-    // Per-direction buffers reused across the directions; the winner's predictors
-    // are swapped out.
-    let mut best: Option<(f32, u8)> = None;
-    let (mut best_u, mut best_v) = (Vec::new(), Vec::new());
-    let (mut pred_u, mut pred_v) = (vec![0i32; n], vec![0i32; n]);
-    let (mut res_u, mut res_v) = (vec![0f32; n], vec![0f32; n]);
-    let (mut lev_u, mut lev_v) = (Vec::new(), Vec::new());
-    let (mut rec_u, mut rec_v) = (vec![0f32; cw * ch], vec![0f32; cw * ch]);
-    for dir in 0u8..mhccp::MHCCP_MODE_NUM as u8 {
-        let pu = mhccp::derive_params(&luma_ref, &cref_u, dir, bd);
-        let pv = mhccp::derive_params(&luma_ref, &cref_v, dir, bd);
-        pred_u.resize(n, 0);
-        pred_v.resize(n, 0);
-        mhccp::predict_block(
-            &luma_ref,
-            &pu,
-            dir,
-            ctx.have_top,
-            ctx.have_left,
-            bd,
-            &mut pred_u,
-        );
-        mhccp::predict_block(
-            &luma_ref,
-            &pv,
-            dir,
-            ctx.have_top,
-            ctx.have_left,
-            bd,
-            &mut pred_v,
-        );
-        for ((r, &s), &c) in res_u.iter_mut().zip(&src_u[..n]).zip(pred_u.iter()) {
-            *r = s - c as f32;
-        }
-        for ((r, &s), &c) in res_v.iter_mut().zip(&src_v[..n]).zip(pred_v.iter()) {
-            *r = s - c as f32;
-        }
-        chroma.project_scan_into(&res_u, 0.0, scan, &mut lev_u);
-        chroma.project_scan_into(&res_v, 0.0, scan, &mut lev_v);
-        itx422::reconstruct_chroma_pred_tx_into(
-            &pred_u, &lev_u, qstep, scan, cw, ch, bd, 0, &mut rec_u,
-        );
-        itx422::reconstruct_chroma_pred_tx_into(
-            &pred_v, &lev_v, qstep, scan, cw, ch, bd, 0, &mut rec_v,
-        );
-        // filter_dir bits from the size-group default CDF.
-        let dir_bits = filter_dir_bits(ctx.size_group as usize, dir);
-        let j = crate::av2::helpers::dist_flat(src_u, &rec_u, cw)
-            + crate::av2::helpers::dist_flat(src_v, &rec_v, cw)
-            + lambda * (coeff_rate_f32(&lev_u) + coeff_rate_f32(&lev_v) + switch_bits + dir_bits);
-        if best.as_ref().map(|(bj, _)| j < *bj).unwrap_or(true) {
-            best = Some((j, dir));
-            std::mem::swap(&mut best_u, &mut pred_u);
-            std::mem::swap(&mut best_v, &mut pred_v);
-        }
-    }
-    let best = best.map(|(j, dir)| {
-        (
-            j,
-            CflChoice {
-                js: 0,
-                sign_u: 0,
-                sign_v: 0,
-                mag_u: 0,
-                mag_v: 0,
-                ctx_u: 0,
-                ctx_v: 0,
-                pred_u: best_u,
-                pred_v: best_v,
-                mhccp: Some(MhccpDecision {
-                    mh_dir: dir,
-                    size_group: ctx.size_group,
-                }),
-            },
-        )
-    });
+    Some(luma_ref)
+}
 
-    match best {
-        Some((j, choice)) => {
-            // AVM selects MHCCP purely by RD cost (`av2_txfm_uvrd` + mode-signal
-            // rate, compared via `RDCOST`); it wins only when its full rate-distortion
-            // cost `j` beats the incumbent (DC / classic-alpha CfL). `j` already folds
-            // in the reconstructed SSE plus lambda-weighted coefficient, switch and
-            // filter_dir bits, so the decision is a direct `j < baseline_j`. An earlier
-            // MSE-margin heuristic over-selected MHCCP (spending chroma bits for no
-            // SSIMULACRA2 benefit); the pure-RD rule matches AVM and is never RD-negative
-            // across correlated / semi-correlated / decorrelated calibration content.
-            if j < baseline_j { Some(choice) } else { None }
-        }
-        _ => None,
+fn mhccp_decide_with_refs(
+    ctx: &MhccpCtx,
+    input: &MhccpDecisionInput<'_>,
+    luma_ref: mhccp::MhccpRefBuf,
+    scratch: &mut MhccpScratch,
+) -> Option<CflChoice> {
+    let MhccpDecisionInput {
+        source_u: src_u,
+        source_v: src_v,
+        width: cw,
+        height: ch,
+        rd,
+        scan,
+        baseline_j,
+    } = *input;
+    let ChromaRdSpec {
+        basis: chroma,
+        qstep,
+        lambda,
+        bit_depth: bd,
+    } = rd;
+    let n = cw * ch;
+
+    // filter_dir signaling cost (3-ary) + mhccp switch (1 bit), approximated in
+    // bits from the default CDFs; the classic alpha/index bits saved are folded
+    // into `baseline_j`'s incumbent already, so here we only add MHCCP's own.
+    let switch_bits = 1.0_f32;
+
+    let mut best_j = baseline_j;
+    let dir_bits = std::array::from_fn::<_, { mhccp::MHCCP_MODE_NUM }, _>(|d| {
+        filter_dir_bits(ctx.size_group as usize, d as u8)
+    });
+    if lambda >= 0.0
+        && dir_bits
+            .iter()
+            .all(|&bits| lambda * (switch_bits + bits) >= best_j)
+    {
+        return None;
     }
+    let MhccpScratch {
+        residual,
+        levels,
+        recon,
+        predictors,
+    } = scratch;
+    residual.resize(n, 0.0);
+    recon.resize(n, 0.0);
+    let mut best_dir = None;
+    let mut best_pred = [Vec::new(), Vec::new()];
+    // Regression never reads row or column zero. With LINE_NUM = 1 those
+    // are the only padded chroma samples, even on the superblock top edge.
+    // Read just the two causal targets at each fit position.
+    let stride = ctx.pcw;
+    let xmax = ctx.bounds.chroma_width.min(stride).saturating_sub(1);
+    let ymax = |plane: &[f32]| {
+        ctx.bounds
+            .chroma_height
+            .min(plane.len() / stride)
+            .saturating_sub(1)
+    };
+    let (umax, vmax) = (ymax(ctx.recu), ymax(ctx.recv));
+    let params = mhccp::derive_params(&luma_ref, bd, |i, j| {
+        let x = (ctx.cx + i).saturating_sub(luma_ref.left_lines).min(xmax);
+        let y = (ctx.cy + j).saturating_sub(luma_ref.above_lines);
+        [
+            ctx.recu[y.min(umax) * stride + x].round() as i32,
+            ctx.recv[y.min(vmax) * stride + x].round() as i32,
+        ]
+    });
+    'direction: for (dir, (params, bits)) in params.into_iter().zip(dir_bits).enumerate() {
+        let dir = dir as u8;
+        if lambda >= 0.0 && lambda * (switch_bits + bits) >= best_j {
+            continue;
+        }
+        let (mut dist, mut rate) = (0.0, 0.0);
+        for ((param, pred), src) in params.iter().zip(predictors.iter_mut()).zip([src_u, src_v]) {
+            pred.resize(n, 0);
+            mhccp::predict_block(&luma_ref, param, dir, bd, pred);
+            for ((r, &s), &c) in residual.iter_mut().zip(&src[..n]).zip(pred.iter()) {
+                *r = s - c as f32;
+            }
+            chroma.project_scan_into(residual, 0.0, scan, levels);
+            rate += coeff_rate_f32(levels);
+            // Unmeasured distortion and the next plane's rate are nonnegative.
+            // Preserve the original (U + V) + switch + direction bit ordering.
+            let rate_cost = lambda * (rate + switch_bits + bits);
+            if lambda >= 0.0 && dist + rate_cost >= best_j {
+                continue 'direction;
+            }
+            itx422::reconstruct_chroma_pred_tx_into(
+                pred, levels, qstep, scan, cw, ch, bd, 0, recon,
+            );
+            dist += crate::av2::helpers::dist_flat(src, recon, cw);
+            if lambda >= 0.0 && dist + rate_cost >= best_j {
+                continue 'direction;
+            }
+        }
+        let j = dist + lambda * (rate + switch_bits + bits);
+        if j < best_j {
+            best_j = j;
+            best_dir = Some(dir);
+            std::mem::swap(&mut best_pred, predictors);
+        }
+    }
+    let [best_u, best_v] = best_pred;
+    Some(CflChoice {
+        js: 0,
+        sign_u: 0,
+        sign_v: 0,
+        mag_u: 0,
+        mag_v: 0,
+        ctx_u: 0,
+        ctx_v: 0,
+        pred_u: best_u,
+        pred_v: best_v,
+        mhccp: Some(MhccpDecision {
+            mh_dir: best_dir?,
+            size_group: ctx.size_group,
+        }),
+    })
 }
 
 /// Reconstruction, source, geometry and RD state for one per-leaf MHCCP trial.
@@ -1238,6 +1273,13 @@ pub(crate) struct MhccpLeafInput<'a> {
 
 /// Per-leaf MHCCP evaluation shared by all chroma leaves and formats.
 pub(crate) fn mhccp_eval_leaf(input: &MhccpLeafInput<'_>) -> Option<CflChoice> {
+    mhccp_eval_leaf_with_scratch(input, &mut MhccpScratch::default())
+}
+
+pub(crate) fn mhccp_eval_leaf_with_scratch(
+    input: &MhccpLeafInput<'_>,
+    scratch: &mut MhccpScratch,
+) -> Option<CflChoice> {
     let MhccpLeafInput {
         reconstructed_luma: recy,
         luma_stride: pw,
@@ -1263,33 +1305,6 @@ pub(crate) fn mhccp_eval_leaf(input: &MhccpLeafInput<'_>) -> Option<CflChoice> {
         scan,
         coded_mask,
     } = *input;
-    let ChromaRdSpec {
-        basis: chroma,
-        qstep,
-        lambda,
-        bit_depth: bd,
-    } = rd;
-    let n = cw * ch;
-    // DC-incumbent J = the FULL RD cost of the actual DC-prediction path: code the
-    // DC-predicted chroma residual (project -> quantise -> reconstruct) and measure
-    // reconstructed SSE + lambda*coeff-rate, exactly like the MHCCP candidate's `j`.
-    // The previous baseline used only the flat DC-prediction SSE (no residual coding,
-    // no rate), which is far larger than the real DC path -> MHCCP always "won" the
-    // comparison and was selected even though DC+residuals reconstructs the chroma
-    // 8+ dB better (the 4:4:4 low/mid-quality "green cast" collapse).
-    let bres_u: Vec<f32> = src_u[..n].iter().map(|&s| s - dc_u).collect();
-    let bres_v: Vec<f32> = src_v[..n].iter().map(|&s| s - dc_v).collect();
-    let blev_u = chroma.project_scan(&bres_u, 0.0, scan);
-    let blev_v = chroma.project_scan(&bres_v, 0.0, scan);
-    // Match the actual non-MHCCP DC chroma path (code_444_chroma_leaf else-branch),
-    // which uses the scalar-pred `reconstruct_chroma` (its own dc tx-scale/index) —
-    // NOT the array-pred `_cfl` variant, which reconstructs differently and made the
-    // baseline underestimate the DC path, letting MHCCP win when DC was better.
-    let brec_u = itx422::reconstruct_chroma(dc_u, &blev_u, qstep, scan, cw, ch, bd);
-    let brec_v = itx422::reconstruct_chroma(dc_v, &blev_v, qstep, scan, cw, ch, bd);
-    let sse = (crate::av2::helpers::dist_flat(&src_u[..n], &brec_u, cw)
-        + crate::av2::helpers::dist_flat(&src_v[..n], &brec_v, cw))
-        + lambda * (coeff_rate_f32(&blev_u) + coeff_rate_f32(&blev_v));
     let bw4 = (cw << (ssx as usize)) / 4;
     let bh4 = (ch << (ssy as usize)) / 4;
     let ctx = MhccpCtx {
@@ -1315,7 +1330,46 @@ pub(crate) fn mhccp_eval_leaf(input: &MhccpLeafInput<'_>) -> Option<CflChoice> {
         size_group: mhccp_size_group_wh4(bw4, bh4),
         coded: coded_mask,
     };
-    mhccp_decide(
+    // Reject unsupported geometry and low-variance references before paying
+    // for the DC incumbent's two transforms and reconstructions.
+    let refs = mhccp_references(&ctx, cw, ch)?;
+    let ChromaRdSpec {
+        basis: chroma,
+        qstep,
+        lambda,
+        bit_depth: bd,
+    } = rd;
+    let n = cw * ch;
+    // DC-incumbent J = the FULL RD cost of the actual DC-prediction path: code the
+    // DC-predicted chroma residual (project -> quantise -> reconstruct) and measure
+    // reconstructed SSE + lambda*coeff-rate, exactly like the MHCCP candidate's `j`.
+    // The previous baseline used only the flat DC-prediction SSE (no residual coding,
+    // no rate), which is far larger than the real DC path -> MHCCP always "won" the
+    // comparison and was selected even though DC+residuals reconstructs the chroma
+    // 8+ dB better (the 4:4:4 low/mid-quality "green cast" collapse).
+    let MhccpScratch {
+        residual,
+        levels,
+        recon,
+        ..
+    } = scratch;
+    residual.resize(n, 0.0);
+    recon.resize(n, 0.0);
+    let mut baseline = |src: &[f32], dc: f32| {
+        for (r, &s) in residual.iter_mut().zip(&src[..n]) {
+            *r = s - dc;
+        }
+        chroma.project_scan_into(residual, 0.0, scan, levels);
+        itx422::reconstruct_chroma_into(dc, levels, qstep, scan, cw, ch, bd, recon);
+        (
+            crate::av2::helpers::dist_flat(&src[..n], recon, cw),
+            coeff_rate_f32(levels),
+        )
+    };
+    let (du, ru) = baseline(src_u, dc_u);
+    let (dv, rv) = baseline(src_v, dc_v);
+    let sse = (du + dv) + lambda * (ru + rv);
+    mhccp_decide_with_refs(
         &ctx,
         &MhccpDecisionInput {
             source_u: src_u,
@@ -1326,6 +1380,8 @@ pub(crate) fn mhccp_eval_leaf(input: &MhccpLeafInput<'_>) -> Option<CflChoice> {
             scan,
             baseline_j: sse,
         },
+        refs,
+        scratch,
     )
 }
 

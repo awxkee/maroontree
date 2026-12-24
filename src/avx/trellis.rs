@@ -29,7 +29,8 @@
 
 use core::arch::x86_64::*;
 
-use crate::cost::{COEF_RATE_LUT, coef_rate_bits, rate_cost};
+use crate::cost::COEF_RATE_LUT;
+use crate::trellis_dist::round_down_scalar_one;
 
 #[inline]
 #[target_feature(enable = "avx2")]
@@ -65,133 +66,30 @@ fn q2_for_scan_chunk4(i: usize, dc_q2: f32, ac_q2: f32) -> __m128 {
     }
 }
 
+/// The eight most common levels fit in one register. Larger levels use
+/// gathers, guarded by the caller's unsigned 0..64 range check.
 #[inline]
 #[target_feature(enable = "avx2")]
-fn abs_i32x4(v: __m128i) -> __m128i {
-    let sign = _mm_srai_epi32::<31>(v);
-    _mm_sub_epi32(_mm_xor_si128(v, sign), sign)
-}
-
-#[inline]
-#[target_feature(enable = "avx2,fma")]
-fn round_down_cost8(
-    tf: &[f32],
-    cf: &[i32],
-    idx: __m256i,
-    i: usize,
-    dc_q2: f32,
-    ac_q2: f32,
-    lambda: f32,
-) -> Option<i32> {
-    let c = unsafe { _mm256_i32gather_epi32::<4>(cf.as_ptr(), idx) };
-    let l_i = _mm256_abs_epi32(c);
-
-    // Keep the SIMD path LUT-only. Higher magnitudes are rare here and need the
-    // closed-form Golomb tail from coef_rate_bits()
-    let ge64 = _mm256_cmpgt_epi32(l_i, _mm256_set1_epi32(63));
-    if _mm256_movemask_epi8(ge64) != 0 {
-        return None;
-    }
-
-    let at = _mm256_and_ps(
-        unsafe { _mm256_i32gather_ps::<4>(tf.as_ptr(), idx) },
-        _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffff)),
-    );
-    let l_dn_i = _mm256_max_epi32(
-        _mm256_sub_epi32(l_i, _mm256_set1_epi32(1)),
-        _mm256_setzero_si256(),
-    );
-    let l = _mm256_cvtepi32_ps(l_i);
-    let l_dn = _mm256_cvtepi32_ps(l_dn_i);
-    let rate_l = unsafe { _mm256_i32gather_ps::<4>(COEF_RATE_LUT.as_ptr(), l_i) };
-    let rate_dn = unsafe { _mm256_i32gather_ps::<4>(COEF_RATE_LUT.as_ptr(), l_dn_i) };
-    let q2 = q2_for_scan_chunk8(i, dc_q2, ac_q2);
-    let e_l = _mm256_sub_ps(at, l);
-    let e_dn = _mm256_sub_ps(at, l_dn);
-    let cost_l = _mm256_fmadd_ps(
-        q2,
-        _mm256_mul_ps(e_l, e_l),
-        _mm256_mul_ps(_mm256_set1_ps(lambda), rate_l),
-    );
-    let cost_dn = _mm256_fmadd_ps(
-        q2,
-        _mm256_mul_ps(e_dn, e_dn),
-        _mm256_mul_ps(_mm256_set1_ps(lambda), rate_dn),
-    );
-    let better = _mm256_cmp_ps::<_CMP_LT_OS>(cost_dn, cost_l);
-    Some(_mm256_movemask_ps(better))
-}
-
-#[inline]
-#[target_feature(enable = "avx2,fma")]
-fn round_down_cost4(
-    tf: &[f32],
-    cf: &[i32],
-    idx: __m128i,
-    i: usize,
-    dc_q2: f32,
-    ac_q2: f32,
-    lambda: f32,
-) -> Option<i32> {
-    let c = unsafe { _mm_i32gather_epi32::<4>(cf.as_ptr(), idx) };
-    let l_i = abs_i32x4(c);
-
-    let ge64 = _mm_cmpgt_epi32(l_i, _mm_set1_epi32(63));
-    if _mm_movemask_epi8(ge64) != 0 {
-        return None;
-    }
-
-    let at = _mm_and_ps(
-        unsafe { _mm_i32gather_ps::<4>(tf.as_ptr(), idx) },
-        _mm_castsi128_ps(_mm_set1_epi32(0x7fff_ffff)),
-    );
-    let l_dn_i = _mm_max_epi32(_mm_sub_epi32(l_i, _mm_set1_epi32(1)), _mm_setzero_si128());
-    let l = _mm_cvtepi32_ps(l_i);
-    let l_dn = _mm_cvtepi32_ps(l_dn_i);
-    let rate_l = unsafe { _mm_i32gather_ps::<4>(COEF_RATE_LUT.as_ptr(), l_i) };
-    let rate_dn = unsafe { _mm_i32gather_ps::<4>(COEF_RATE_LUT.as_ptr(), l_dn_i) };
-    let q2 = q2_for_scan_chunk4(i, dc_q2, ac_q2);
-    let e_l = _mm_sub_ps(at, l);
-    let e_dn = _mm_sub_ps(at, l_dn);
-    let cost_l = _mm_fmadd_ps(
-        q2,
-        _mm_mul_ps(e_l, e_l),
-        _mm_mul_ps(_mm_set1_ps(lambda), rate_l),
-    );
-    let cost_dn = _mm_fmadd_ps(
-        q2,
-        _mm_mul_ps(e_dn, e_dn),
-        _mm_mul_ps(_mm_set1_ps(lambda), rate_dn),
-    );
-    let better = _mm_cmplt_ps(cost_dn, cost_l);
-    Some(_mm_movemask_ps(better))
-}
-
-#[inline]
-fn round_down_scalar_one(
-    cf: &mut [i32],
-    tf: &[f32],
-    rc: usize,
-    dc_q2: f32,
-    ac_q2: f32,
-    lambda: f32,
-) {
-    let c = cf[rc];
-    if c == 0 {
-        return;
-    }
-    let l = c.unsigned_abs();
-    let dq2 = if rc == 0 { dc_q2 } else { ac_q2 };
-    let at = tf[rc].abs();
-    let e_l = at - l as f32;
-    let e_dn = at - (l - 1) as f32;
-    let cost_l = dq2 * (e_l * e_l) + rate_cost(lambda, coef_rate_bits(l));
-    let cost_dn = dq2 * (e_dn * e_dn) + rate_cost(lambda, coef_rate_bits(l - 1));
-    if cost_dn < cost_l {
-        cf[rc] = if c < 0 { -(l as i32 - 1) } else { l as i32 - 1 };
+fn rate_pair(level: __m256i, lower: __m256i) -> (__m256, __m256) {
+    if _mm256_testz_si256(level, _mm256_set1_epi32(!7)) != 0 {
+        let rates = unsafe { _mm256_loadu_ps(COEF_RATE_LUT.as_ptr()) };
+        (
+            _mm256_permutevar8x32_ps(rates, level),
+            _mm256_permutevar8x32_ps(rates, lower),
+        )
+    } else {
+        unsafe {
+            (
+                _mm256_i32gather_ps::<4>(COEF_RATE_LUT.as_ptr(), level),
+                _mm256_i32gather_ps::<4>(COEF_RATE_LUT.as_ptr(), lower),
+            )
+        }
     }
 }
 
+/// Compute both distortions with the targets still in registers. Keep the
+/// original groups of eight, then four: a single large level switches the
+/// whole group to non-fused scalar costs, which can change near-ties.
 #[target_feature(enable = "avx2,fma")]
 pub(crate) fn trellis_round_down_scan_avx2(
     cf: &mut [i32],
@@ -200,63 +98,88 @@ pub(crate) fn trellis_round_down_scan_avx2(
     dc_q2: f32,
     ac_q2: f32,
     lambda: f32,
+    (dst_cur, dst_zero): (&mut [f32], &mut [f32]),
 ) {
-    let mut i = 0usize;
     let n = scan.len();
-    while i + 8 <= n {
-        let idx = unsafe { load_scan8(scan, i) };
-        match round_down_cost8(tf, cf, idx, i, dc_q2, ac_q2, lambda) {
-            Some(mut mask) => {
-                while mask != 0 {
-                    let lane = mask.trailing_zeros() as usize;
-                    let rc = unsafe { *scan.get_unchecked(i + lane) } as usize;
-                    let c = unsafe { *cf.get_unchecked(rc) };
-                    if c != 0 {
-                        let l = c.unsigned_abs();
-                        unsafe {
-                            *cf.get_unchecked_mut(rc) =
-                                if c < 0 { -(l as i32 - 1) } else { l as i32 - 1 };
-                        }
-                    }
-                    mask &= mask - 1;
-                }
-            }
-            None => {
-                for &rc32 in scan[i..i + 8].iter() {
-                    round_down_scalar_one(cf, tf, rc32 as usize, dc_q2, ac_q2, lambda);
-                }
-            }
-        }
-        i += 8;
-    }
+    assert!(dst_cur.len() >= n && dst_zero.len() >= n);
+    let lambda_v = _mm256_set1_ps(lambda);
+    let abs = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffff));
+    let mut i = 0;
     while i + 4 <= n {
-        let idx = unsafe { load_scan4(scan, i) };
-        match round_down_cost4(tf, cf, idx, i, dc_q2, ac_q2, lambda) {
-            Some(mut mask) => {
-                while mask != 0 {
-                    let lane = mask.trailing_zeros() as usize;
-                    let rc = unsafe { *scan.get_unchecked(i + lane) } as usize;
-                    let c = unsafe { *cf.get_unchecked(rc) };
-                    if c != 0 {
-                        let l = c.unsigned_abs();
-                        unsafe {
-                            *cf.get_unchecked_mut(rc) =
-                                if c < 0 { -(l as i32 - 1) } else { l as i32 - 1 };
-                        }
-                    }
-                    mask &= mask - 1;
-                }
+        let wide = i + 8 <= n;
+        let count = if wide { 8 } else { 4 };
+        // The scan starts at DC and visits each coefficient exactly once.
+        // Use a four-lane gather for the last quartet, with zero high lanes.
+        let (levels, targets) = unsafe {
+            if wide {
+                let idx = load_scan8(scan, i);
+                (
+                    _mm256_i32gather_epi32::<4>(cf.as_ptr(), idx),
+                    _mm256_i32gather_ps::<4>(tf.as_ptr(), idx),
+                )
+            } else {
+                let idx = load_scan4(scan, i);
+                (
+                    _mm256_zextsi128_si256(_mm_i32gather_epi32::<4>(cf.as_ptr(), idx)),
+                    _mm256_zextps128_ps256(_mm_i32gather_ps::<4>(tf.as_ptr(), idx)),
+                )
             }
-            None => {
-                for &rc32 in scan[i..i + 4].iter() {
-                    round_down_scalar_one(cf, tf, rc32 as usize, dc_q2, ac_q2, lambda);
-                }
+        };
+        let level = _mm256_abs_epi32(levels);
+        if _mm256_testz_si256(level, _mm256_set1_epi32(!63)) == 0 {
+            for j in i..i + count {
+                (dst_cur[j], dst_zero[j]) =
+                    round_down_scalar_one(cf, tf, scan[j] as usize, dc_q2, ac_q2, lambda);
+            }
+            i += count;
+            continue;
+        }
+
+        let at = _mm256_and_ps(targets, abs);
+        let q = q2_for_scan_chunk8(i, dc_q2, ac_q2);
+        let zero = _mm256_mul_ps(q, _mm256_mul_ps(at, at));
+        let cur = if _mm256_testz_si256(level, level) != 0 {
+            zero
+        } else {
+            let lower = _mm256_max_epi32(
+                _mm256_sub_epi32(level, _mm256_set1_epi32(1)),
+                _mm256_setzero_si256(),
+            );
+            let (rate, rate_dn) = rate_pair(level, lower);
+            let e = _mm256_sub_ps(at, _mm256_cvtepi32_ps(level));
+            let e_dn = _mm256_sub_ps(at, _mm256_cvtepi32_ps(lower));
+            let sq = _mm256_mul_ps(e, e);
+            let sq_dn = _mm256_mul_ps(e_dn, e_dn);
+            let cost = _mm256_fmadd_ps(q, sq, _mm256_mul_ps(lambda_v, rate));
+            let cost_dn = _mm256_fmadd_ps(q, sq_dn, _mm256_mul_ps(lambda_v, rate_dn));
+            let better = _mm256_cmp_ps::<_CMP_LT_OS>(cost_dn, cost);
+            // Only changed coefficients need scattering. Zero levels (and
+            // upper padding lanes) always tie and cannot set a mask bit.
+            let mut mask = _mm256_movemask_ps(better);
+            while mask != 0 {
+                let lane = mask.trailing_zeros() as usize;
+                let c = &mut cf[scan[i + lane] as usize];
+                *c -= c.signum();
+                mask &= mask - 1;
+            }
+            // The selection uses fused costs, but distortion rounds separately.
+            _mm256_mul_ps(q, _mm256_blendv_ps(sq, sq_dn, better))
+        };
+        // SAFETY: both outputs cover the scan and count values remain.
+        unsafe {
+            if wide {
+                _mm256_storeu_ps(dst_cur.as_mut_ptr().add(i), cur);
+                _mm256_storeu_ps(dst_zero.as_mut_ptr().add(i), zero);
+            } else {
+                _mm_storeu_ps(dst_cur.as_mut_ptr().add(i), _mm256_castps256_ps128(cur));
+                _mm_storeu_ps(dst_zero.as_mut_ptr().add(i), _mm256_castps256_ps128(zero));
             }
         }
-        i += 4;
+        i += count;
     }
-    for &rc32 in unsafe { scan.get_unchecked(i..n) } {
-        round_down_scalar_one(cf, tf, rc32 as usize, dc_q2, ac_q2, lambda);
+    for j in i..n {
+        (dst_cur[j], dst_zero[j]) =
+            round_down_scalar_one(cf, tf, scan[j] as usize, dc_q2, ac_q2, lambda);
     }
 }
 
@@ -293,7 +216,7 @@ pub(crate) fn trellis_dist_current_zero_scan_avx2(
     while i + 4 <= n {
         let idx = unsafe { load_scan4(scan, i) };
         let t = unsafe { _mm_i32gather_ps::<4>(tf.as_ptr(), idx) };
-        let lev_i = abs_i32x4(unsafe { _mm_i32gather_epi32::<4>(cf.as_ptr(), idx) });
+        let lev_i = _mm_abs_epi32(unsafe { _mm_i32gather_epi32::<4>(cf.as_ptr(), idx) });
         let lev = _mm_cvtepi32_ps(lev_i);
         let q2 = q2_for_scan_chunk4(i, dc_q2, ac_q2);
         let at = _mm_and_ps(t, abs_mask4);

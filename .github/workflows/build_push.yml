@@ -52,7 +52,7 @@ jobs:
     strategy:
       matrix:
         features: [ "" ]
-    runs-on: macos-latest
+    runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
@@ -88,7 +88,7 @@ jobs:
 
   clippy_arm:
     name: Clippy ARM
-    runs-on: macos-latest
+    runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable

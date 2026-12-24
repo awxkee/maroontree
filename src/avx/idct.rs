@@ -27,7 +27,7 @@
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 #![allow(clippy::needless_range_loop)]
-use crate::idct::IdctDequant;
+use crate::idct::{IdctDequant, constant_idct};
 
 #[cfg(target_arch = "x86")]
 use std::arch::x86::*;
@@ -2405,8 +2405,28 @@ fn can_use_s16_inverse(dequant: &IdctDequant) -> bool {
         && dequant.cmax == i16::MAX as i32
 }
 
+#[inline]
+#[target_feature(enable = "avx2")]
+fn only_dc<const N: usize>(levels: &[i32; N], w: usize) -> bool {
+    // Reject dense blocks at the two lowest AC frequencies. Overlap the
+    // first two groups by one term to keep every load a full vector.
+    const { assert!(N >= 64 && N.is_multiple_of(32)) };
+    if (levels[1] | levels[w]) != 0 || !crate::avx::all_zero_i32_avx2(&levels[1..33]) {
+        return false;
+    }
+    for group in levels[32..].as_chunks::<32>().0 {
+        if !crate::avx::all_zero_i32_avx2(group) {
+            return false;
+        }
+    }
+    true
+}
+
 #[target_feature(enable = "avx2")]
 pub(crate) fn idct_dequant_8x8_avx2(levels: &[i32; 64], dequant: &IdctDequant) -> [i32; 64] {
+    if only_dc(levels, 8) {
+        return constant_idct(levels[0], dequant);
+    }
     if can_use_s16_inverse(dequant) {
         return inverse_8x8_s16_avx2(levels, dequant);
     }
@@ -2435,6 +2455,9 @@ pub(crate) fn idct_dequant_8x8_avx2(levels: &[i32; 64], dequant: &IdctDequant) -
 
 #[target_feature(enable = "avx2")]
 pub(crate) fn idct_dequant_16x16_avx2(levels: &[i32; 256], dequant: &IdctDequant) -> [i32; 256] {
+    if only_dc(levels, 16) {
+        return constant_idct(levels[0], dequant);
+    }
     if can_use_s16_inverse(dequant) {
         return inverse_dct_s16_avx2::<256, 16, 16, false, false, 2>(levels, dequant);
     }
@@ -2443,6 +2466,9 @@ pub(crate) fn idct_dequant_16x16_avx2(levels: &[i32; 256], dequant: &IdctDequant
 
 #[target_feature(enable = "avx2")]
 pub(crate) fn idct_dequant_32x32_avx2(levels: &[i32; 1024], dequant: &IdctDequant) -> [i32; 1024] {
+    if only_dc(levels, 32) {
+        return constant_idct(levels[0], dequant);
+    }
     if can_use_s16_inverse(dequant) {
         return inverse_dct_s16_avx2::<1024, 32, 32, true, false, 2>(levels, dequant);
     }
@@ -2452,6 +2478,26 @@ pub(crate) fn idct_dequant_32x32_avx2(levels: &[i32; 1024], dequant: &IdctDequan
 #[cfg(test)]
 mod dequant_parity_tests {
     use super::*;
+
+    #[test]
+    fn dc_shortcut_rejects_every_ac_position() {
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        fn check<const N: usize>(w: usize) {
+            let mut levels = [0; N];
+            levels[0] = -137;
+            assert!(unsafe { only_dc(&levels, w) });
+            for i in 1..N {
+                levels[i] = 1;
+                assert!(!unsafe { only_dc(&levels, w) }, "width={w} ac={i}");
+                levels[i] = 0;
+            }
+        }
+        check::<64>(8);
+        check::<256>(16);
+        check::<1024>(32);
+    }
 
     fn scalar(level: i32, q: i32, cf_max: i32, dq1: bool) -> i32 {
         let product = u64::from(level.unsigned_abs()) * q as u64;

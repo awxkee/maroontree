@@ -171,10 +171,10 @@ impl Speed {
         }
     }
 
-    /// Palette clustering is deliberately outside the Fast tier. It performs
-    pub(crate) fn try_palette(self) -> bool {
+    /// Fast only tries exact palettes on frames with screen content.
+    pub(crate) fn try_palette(self, screen_frame: bool) -> bool {
         match self {
-            Speed::Fast => false,
+            Speed::Fast => screen_frame,
             Speed::Medium => crate::tuning::get().palette_medium,
             Speed::ExtraSlow | Speed::Slow => true,
         }
@@ -182,7 +182,7 @@ impl Speed {
 
     pub(crate) fn palette_refine_budget(self) -> usize {
         match self {
-            Speed::Fast => 0,
+            Speed::Fast => 1,
             Speed::Medium => crate::tuning::get().palette_budget_medium as usize,
             Speed::Slow | Speed::ExtraSlow => 2,
         }
@@ -280,8 +280,10 @@ pub struct EncodeConfig {
     pub adaptive_quant: bool,
     pub variance_boost: bool,
     pub dark_aq: bool,
-    /// Enable AV1 CDEF (Slow and ExtraSlow always enable it). AV2 stills always search
-    /// CDEF per superblock and ignore this flag.
+    /// Request AV1 CDEF search on Fast and Medium. By default these tiers
+    /// can signal one frame-wide strength for sharp contours. Slow and
+    /// ExtraSlow enable CDEF automatically. IntraBC disables loop filters.
+    /// AV2 stills always search CDEF per superblock and ignore this flag.
     pub cdef: bool,
     /// Enable luma Wiener loop restoration (off by default)
     pub wiener: bool,
@@ -444,8 +446,8 @@ impl EncodeConfig {
         self
     }
 
-    /// CDEF as actually coded: on when requested, and always at Slow and
-    /// ExtraSlow.
+    /// Enable CDEF search. The frame driver also handles the single-strength
+    /// contour preset and the IntraBC exclusion.
     pub(crate) fn cdef_enabled(&self) -> bool {
         self.cdef || self.speed.at_least_slow()
     }
@@ -507,7 +509,7 @@ impl EncodeConfig {
         )
     }
 
-    /// Enable the in-loop CDEF filter
+    /// Request CDEF search. See [`Self::cdef`] for automatic filtering.
     pub fn with_cdef(mut self, v: bool) -> Self {
         self.cdef = v;
         self
@@ -2145,13 +2147,18 @@ mod tests {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/opt/homebrew/bin/avifdec"));
         for chroma in [ChromaFormat::Yuv420, ChromaFormat::Yuv444] {
-            for intrabc in [false, true] {
+            for (speed, intrabc) in [
+                (Speed::Fast, false),
+                (Speed::Fast, true),
+                (Speed::Slow, false),
+                (Speed::Slow, true),
+            ] {
                 let config = |threads| {
                     EncodeConfig::new()
                         .with_quality(60)
                         .with_chroma(chroma)
                         .with_threads(threads)
-                        .with_speed(Speed::Slow)
+                        .with_speed(speed)
                         .with_adaptive_quant(false)
                         .with_variance_boost(false)
                         .with_screen_content(true)
@@ -2159,9 +2166,9 @@ mod tests {
                 };
                 let serial = encode_rgb8(&image, &config(1)).unwrap();
                 let wavefront = encode_rgb8(&image, &config(4)).unwrap();
-                assert_eq!(wavefront, serial, "{chroma:?} intrabc={intrabc}");
+                assert_eq!(wavefront, serial, "{speed:?} {chroma:?} intrabc={intrabc}");
                 if decoder.is_file() {
-                    let tag = format!("screen-palette-{chroma:?}-{intrabc}");
+                    let tag = format!("screen-palette-{speed:?}-{chroma:?}-{intrabc}");
                     let input = temp_path(&tag, "avif");
                     let output = temp_path(&tag, "png");
                     std::fs::write(&input, serial).unwrap();

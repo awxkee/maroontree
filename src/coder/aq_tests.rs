@@ -30,6 +30,116 @@
 use super::*;
 
 #[test]
+fn skip_cones_match_direct_dependency_sum() {
+    for (rows, cols) in [(1, 1), (1, 7), (8, 1), (4, 2), (13, 9)] {
+        let grid = SkipCones::new(rows, cols);
+        let own = |r: usize, c: usize| -> SkipStats {
+            std::array::from_fn(|i| std::array::from_fn(|j| std::array::from_fn(|k| {
+                ((r * 73 + c * 17 + i * 7 + j * 3 + k) % 29) as u32
+            })))
+        };
+        for row in 0..rows {
+            for col in 0..cols {
+                let mut expected = [[[0; 2]; 13]; 5];
+                for r in 0..=row {
+                    let end = if r == row { col } else { cols.min(col + row - r + 1) };
+                    for c in 0..end {
+                        skip_stats_add(&mut expected, &own(r, c));
+                    }
+                }
+                let mut actual = grid.before(row, col);
+                assert_eq!(actual, expected, "{rows}x{cols} at ({row},{col})");
+                skip_stats_add(&mut actual, &own(row, col));
+                grid.publish(row, col, actual);
+            }
+        }
+    }
+}
+
+#[test]
+fn medium_mono_keeps_8x8_leaves_despite_partition_floor() {
+    let src = [vec![128; 32 * 32], vec![], vec![]];
+    let tile = LossyTile::new(Chroma::Mono, 120, 8, 32, 32, &src, QmLevels::FLAT)
+        .with_speed(Speed::Medium);
+    let n = Node { bl: 3, x8: 0, y8: 0, sz8: 2, thr: false, lhb: false };
+    assert!(matches!(
+        tile.decide_node(&n, tile.node_kind(&n), None),
+        NodeChoice::Part(Part16::Split)
+    ));
+}
+
+#[test]
+fn screen_color_limits_match_palette_histogram() {
+    for bd in [8, 10, 12] {
+        let threshold = 64u16 << (bd - 8);
+        let max = (1u16 << bd) - 1;
+        for dim in [8, 16] {
+            for n in 1..=17 {
+                for span in [threshold - 1, threshold, threshold + 1, max] {
+                    let mut src = [0u16; 32 * 32];
+                    for i in 0..dim * dim {
+                        let offset = (i % n) as u16 * span / (n as u16 - 1).max(1);
+                        src[(3 + i / dim) * 32 + 5 + i % dim] = max - offset;
+                    }
+                    let hist = block_color_histogram(&src, 32, 5, 3, dim, dim);
+                    for limit in [8, 12, 16] {
+                        let expected = hist.as_ref().and_then(|h| {
+                            let range = h[h.len() - 1].0 - h[0].0;
+                            (range >= i32::from(threshold) && h.len() <= limit)
+                                .then_some(h.len() as u32)
+                        });
+                        assert_eq!(
+                            screen_color_count(&src, 32, 5, 3, dim, bd, limit as u32),
+                            expected
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn chroma_shortlist_matches_exhaustive_ranking_including_ties() {
+    for flat in [false, true] {
+        let src = [4096, 1024, 1024].map(|len| {
+            (0..len)
+                .map(|i| if flat { 128 } else { ((i * 53 + i / 7) % 256) as u16 })
+                .collect::<Vec<u16>>()
+        });
+        let mut tile = LossyTile::new(Chroma::I420, 120, 8, 64, 64, &src, QmLevels::FLAT)
+            .with_speed(Speed::Slow);
+        tile.ctx.recon.clone_from(&src);
+        for w in [4, 8] {
+            let mut all = Vec::new();
+            for mode in V_PRED..=PAETH_PRED {
+                let radius = if (V_PRED..=VERT_LEFT_PRED).contains(&mode) { 3 } else { 0 };
+                for delta in -radius..=radius {
+                    let mut cost = 0u64;
+                    for plane in 1..=2 {
+                        let mut pred = [0i32; 64];
+                        tile.k.intrapred.predict_nd_ad(
+                            mode, delta, &tile.ctx.recon[plane], 32, 8, 8, w, w, true, false,
+                            32, 32, tile.chroma_filter_type(16, 16), &mut pred[..w * w], 8,
+                        );
+                        let block = tile.src_blk(plane, 8, 8, w, w);
+                        cost += tile.k.rd.satd_sad_proxy(block, &pred, w);
+                    }
+                    all.push((cost, mode, delta));
+                }
+            }
+            all.sort_unstable();
+            all.truncate((crate::tuning::get().uv8_joint_k as usize).clamp(1, 12));
+            let top = match w {
+                4 => tile.rank_chroma_angles_420::<16>(16, 16, w, 32, true, false),
+                _ => tile.rank_chroma_angles_420::<64>(16, 16, w, 32, true, false),
+            };
+            assert_eq!(top.as_slice(), all);
+        }
+    }
+}
+
+#[test]
 fn cdef_all_candidate_tables_match_per_candidate() {
     use crate::cdef;
     let pool = Pool::new(3);
@@ -812,4 +922,628 @@ fn block64_mode_trial_restores_reconstruction() {
     let (_, _, cost, _, _) = tile.rd_pick_luma64(0, 0, true, false, 1.0);
     assert!(cost.is_finite());
     assert_eq!(tile.ctx.recon[0], before);
+}
+
+#[test]
+fn coefficient_costs_follow_decision_snapshot_switches() {
+    let src = std::array::from_fn(|_| vec![128; 16 * 16]);
+    let mut tile = LossyTile::new(Chroma::I444, 120, 8, 16, 16, &src, QmLevels::FLAT);
+    let prior = tile.model.dec_cdfs.clone();
+    let mut updated = (*prior).clone();
+    updated.base_tok[1][0][0][..3].copy_from_slice(&[24576, 16384, 8192]);
+    updated.br_tok[1][0][0][..3].copy_from_slice(&[28672, 24576, 20480]);
+    let updated = std::sync::Arc::new(updated);
+    for (snapshot, warmed) in [(prior.clone(), false), (updated, true), (prior, false)] {
+        tile.switch_decision_cdfs(snapshot.clone(), warmed);
+        let costs = tile.coef_cost_tables();
+        let base = &snapshot.base_tok[1][0][0];
+        let br = &snapshot.br_tok[1][0][0];
+        assert_eq!(costs.bt[1][0][0][0], cdf_cost(base, 0));
+        assert_eq!(costs.br[1][0][0][0], cdf_cost(br, 0));
+    }
+}
+
+#[test]
+fn chroma_proxy_refinement_preserves_dc_and_respects_reconstruction_epoch() {
+    let mut src = [vec![0; 32 * 32], vec![0; 32 * 32], vec![127; 32 * 32]];
+    for i in 0..32 * 32 {
+        let luma = ((i * 17 + i / 32) & 255) as u16;
+        src[0][i] = luma;
+        src[1][i] = 32 + luma / 2;
+    }
+    let mut tile = LossyTile::new(Chroma::I444, 120, 8, 32, 32, &src, QmLevels::FLAT);
+    let cost = |t: &LossyTile<'_>, refine| t.rd_cost_chroma_block(16, 16, 16, 16, 1.0, refine);
+    let dc = cost(&tile, false);
+    let refined = cost(&tile, true);
+    assert!(refined <= dc);
+    assert_eq!(dc.to_bits(), cost(&tile, false).to_bits());
+    assert_eq!(tile.memo.chroma_rd_cache.borrow().len(), 1);
+    tile.clear_sb_rd_caches();
+    assert_eq!(refined.to_bits(), cost(&tile, true).to_bits());
+    assert_eq!(dc.to_bits(), cost(&tile, false).to_bits());
+
+    tile.ctx.recon[1].fill(96);
+    tile.memo.emit_epoch.set(1);
+    let after = cost(&tile, true);
+    assert_ne!(after.to_bits(), refined.to_bits());
+    tile.clear_sb_rd_caches();
+    assert_eq!(after.to_bits(), cost(&tile, true).to_bits());
+}
+
+#[test]
+fn chroma64_reuses_children_in_plane_order_at_display_edge() {
+    let src = std::array::from_fn(|plane| {
+        (0..64 * 64)
+            .map(|i| {
+                let (x, y) = (i % 64, i / 64);
+                let quadrant = x / 32 + 2 * (y / 32);
+                ((x * (plane + 1) + y * (quadrant + 5) + plane * x * y) % 256) as u16
+            })
+            .collect()
+    });
+    let mut tile = LossyTile::new(Chroma::I444, 120, 8, 64, 64, &src, QmLevels::FLAT);
+    tile.cfg.vis = [(61, 59); 3];
+    let prdo = 1.125;
+    let expected = tile.rd_cost_chroma64_uncached(0, 0, prdo);
+    assert_eq!(
+        tile.rd_cost_chroma64(0, 0, prdo).to_bits(),
+        expected.to_bits()
+    );
+    assert_eq!(tile.memo.chroma_rd_cache.borrow().len(), 4);
+    for (x, y) in [(0, 0), (32, 0), (0, 32), (32, 32)] {
+        tile.rd_cost_chroma_block(x, y, 32, 32, prdo, false);
+    }
+    assert_eq!(tile.memo.chroma_rd_cache.borrow().len(), 4);
+}
+
+#[test]
+fn fast_screen_palette_codes_a_bilevel_block_without_residual() {
+    let mut src = std::array::from_fn(|_| vec![128u16; 256]);
+    for (i, v) in src[0].iter_mut().enumerate() {
+        *v = if (i * i + i / 16) % 7 < 3 { 0 } else { 255 };
+    }
+    let mut tile = LossyTile::new(Chroma::I444, 120, 8, 16, 16, &src, QmLevels::FLAT)
+        .with_speed(Speed::Fast);
+    assert!(!tile.try_palette());
+    tile.cfg.screen_frame = true;
+    let pick = tile.pick_luma16(0, 0, false, false);
+    assert!(pick.palette.is_some());
+    assert!(pick.cf.iter().all(|&c| c == 0));
+    for (&pixel, &prediction) in src[0].iter().zip(pick.pred.iter()) {
+        assert_eq!(i32::from(pixel), prediction);
+    }
+    tile.cfg.screen_content = false;
+    assert!(tile.pick_luma16(0, 0, false, false).palette.is_none());
+}
+
+#[test]
+fn screen_dc_rounds_outward_on_solid_black_and_white() {
+    // Both neighbouring edges have the opposite colour. At qindex 152
+    // the nearest DC level reconstructs 1 or 254 across the whole block.
+    for solid in [0u16, 255] {
+        let src = [vec![solid; 32 * 32], vec![128; 16 * 16], vec![128; 16 * 16]];
+        let mut tile = LossyTile::new(Chroma::I420, 152, 8, 32, 32, &src, QmLevels::FLAT)
+            .with_speed(Speed::Fast);
+        tile.cfg.screen_frame = true;
+        tile.cfg.sparse_edges = true;
+        tile.ctx.recon[0].fill(255 - solid);
+        let pick = tile.pick_luma16(2, 2, false, false);
+        assert_eq!(pick.txtp16, 0);
+        let rr = tile.k.idct.idct_dequant_16x16(&pick.cf, &tile.ctx.quant);
+        for (&p, r) in pick.pred.iter().zip(rr) {
+            assert_eq!((p + r).clamp(0, 255), i32::from(solid));
+        }
+    }
+}
+
+#[test]
+fn coarse_contour_filter_scales_chroma_with_sample_spacing() {
+    for chroma in [Chroma::I420, Chroma::I444] {
+        assert!(edge_cdef(15, 64, chroma).is_none());
+        let mid = edge_cdef(95, 64, chroma).unwrap();
+        assert_eq!(mid.params.strengths, [(8, 2, 6, 2)]);
+        for q in [96, 103] {
+            let transition = edge_cdef(q, 64, chroma).unwrap();
+            assert_eq!(transition.params.strengths, [(15, 2, 12, 2)]);
+        }
+        let uv = if chroma == Chroma::I420 { (7, 1) } else { (15, 2) };
+        for q in [104, 128, 255] {
+            let coarse = edge_cdef(q, 64, chroma).unwrap();
+            assert_eq!(coarse.params.strengths, [(15, 2, uv.0, uv.1)]);
+            assert_eq!(coarse.params.bits, 0);
+            assert!(coarse.grid.is_empty());
+        }
+    }
+}
+
+#[test]
+fn contour_detection_requires_smooth_and_sharp_cells_at_each_depth() {
+    for bd in [8, 10, 12] {
+        let mut y = vec![0u16; 64 * 64];
+        assert!(!has_sparse_edges(&y, 64, 64, bd));
+        for (i, v) in y.iter_mut().enumerate() {
+            *v = ((i % 2) as u16 * 48) << (bd - 8);
+        }
+        assert!(!has_sparse_edges(&y, 64, 64, bd));
+        for row in y.chunks_exact_mut(64) {
+            for block in row.chunks_exact_mut(16) {
+                block[..8].fill(0);
+            }
+        }
+        assert!(has_sparse_edges(&y, 64, 64, bd));
+        assert!(!has_sparse_edges(&y, 64, 8, bd));
+    }
+}
+
+#[test]
+fn rect_trial_matches_sequential_emission_at_the_exact_error_limit() {
+    let n = Node {
+        bl: 3,
+        x8: 2,
+        y8: 2,
+        sz8: 2,
+        thr: false,
+        lhb: false,
+    };
+    for chroma in [Chroma::I420, Chroma::I422, Chroma::I444] {
+        for vert in [false, true] {
+            if vert && chroma == Chroma::I422 {
+                continue;
+            }
+            for screen in [false, true] {
+                let src = std::array::from_fn(|p| {
+                    let (w, h) = if p == 0 {
+                        (32, 32)
+                    } else {
+                        (32 >> chroma.sub_x(), 32 >> chroma.sub_y())
+                    };
+                    (0..w * h)
+                        .map(|i| {
+                            let (x, y) = (i % w, i / w);
+                            if screen {
+                                [17, 192, 244][(x / 5 + y / 3 + p) % 3]
+                            } else {
+                                ((x * 13 + y * 7 + p * 11 + x * y / 7) % 251) as u16
+                            }
+                        })
+                        .collect()
+                });
+                let fresh = || {
+                    let mut t = LossyTile::new(chroma, 122, 8, 32, 32, &src, QmLevels::FLAT)
+                        .with_visible(29, 31)
+                        .with_speed(Speed::ExtraSlow)
+                        .with_screen_content(screen);
+                    t.cfg.screen_frame = screen;
+                    t.ctx.recon.clone_from(&src);
+                    t.ctx.a_mode[4..8].fill(V_PRED as u8);
+                    t.ctx.l_mode[4..8].fill(H_PRED as u8);
+                    if screen {
+                        t.ctx.l_palette[4] = vec![17, 192];
+                        t.ctx.a_palette[4] = vec![17, 244];
+                    }
+                    t.ent.enc.set_semantic_cdfs(&t.ent.cdfs.semantic_slots());
+                    t.ent.enc.begin_semantic_sink();
+                    t
+                };
+                let mut reference = fresh();
+                reference.code_rect16(&n, vert, 2);
+                let error: i64 = (0..4)
+                    .map(|i| reference.trial_quadrant(16, 16, 8, i).0)
+                    .sum();
+                let mut trial = fresh();
+                assert!(trial.trial_rect16(&n, vert, error));
+                assert!(
+                    trial.ctx == reference.ctx,
+                    "{chroma:?} vert={vert} screen={screen}"
+                );
+                assert_eq!(trial.ent.cdfs.skip_stats, reference.ent.cdfs.skip_stats);
+                let (a, b) = (
+                    trial.ent.enc.take_semantic(),
+                    reference.ent.enc.take_semantic(),
+                );
+                assert_eq!(a.ops, b.ops);
+                assert_eq!(a.cdef_point, b.cdef_point);
+
+                let mut losing = fresh();
+                let before = losing.ctx.clone();
+                let snap = losing.trial_snapshot(2, 2, 2);
+                assert!(!losing.trial_rect16(&n, vert, error - 1));
+                losing.trial_restore(2, 2, 2, &snap);
+                assert!(before == losing.ctx);
+            }
+        }
+    }
+}
+
+#[test]
+fn trial_prefix_bits_match_single_pass_after_nested_captures() {
+    let src = std::array::from_fn(|p| {
+        (0..32 * 32)
+            .map(|i| ((i * 19 + p * 13 + i / 32 * 5) % 247) as u16)
+            .collect()
+    });
+    let mut tile = LossyTile::new(Chroma::I444, 122, 8, 32, 32, &src, QmLevels::FLAT)
+        .with_speed(Speed::ExtraSlow);
+    tile.ent
+        .enc
+        .set_semantic_cdfs(&tile.ent.cdfs.semantic_slots());
+    tile.ent.enc.begin_semantic_sink();
+    let n = Node {
+        bl: 2,
+        x8: 0,
+        y8: 0,
+        sz8: 4,
+        thr: false,
+        lhb: false,
+    };
+    let mut cursor = 0;
+    let mut prefix = 0.0;
+    let mut dist = [(0, 0); 4];
+    assert!(tile.code_split_while(&n, |t, i| {
+        dist[i] = t.trial_quadrant(0, 0, 16, i);
+        let next = t
+            .ent
+            .enc
+            .semantic_bits_since(&t.trial_cost_tables(), &mut cursor, prefix);
+        assert!(next >= prefix);
+        prefix = next;
+        true
+    }));
+    let tokens = tile.ent.enc.take_semantic();
+    assert_eq!(cursor, tokens.ops.len());
+    assert_eq!(prefix, tokens.estimate_bits(&tile.trial_cost_tables()));
+    assert_eq!(
+        dist,
+        std::array::from_fn(|i| tile.trial_quadrant(0, 0, 16, i))
+    );
+}
+
+#[test]
+fn losing_split_prefix_restores_the_unsplit_winner() {
+    let src = std::array::from_fn(|_| vec![128u16; 32 * 32]);
+    let fresh = || {
+        let mut tile = LossyTile::new(Chroma::I444, 122, 8, 32, 32, &src, QmLevels::FLAT)
+            .with_speed(Speed::ExtraSlow);
+        tile.ent
+            .enc
+            .set_semantic_cdfs(&tile.ent.cdfs.semantic_slots());
+        tile.ent.enc.begin_semantic_sink();
+        tile
+    };
+    let n = Node {
+        bl: 2,
+        x8: 0,
+        y8: 0,
+        sz8: 4,
+        thr: false,
+        lhb: false,
+    };
+    let mut reference = fresh();
+    reference.code_partition(&n, Part16::None);
+    let expected = reference.ent.enc.take_semantic();
+    let limit = expected.estimate_bits(&reference.trial_cost_tables());
+    // The constant source has no distortion. Check that the split really
+    // loses on syntax before its last child, then exercise full rollback.
+    let mut split = fresh();
+    let (mut cursor, mut bits, mut last) = (0, 0.0, 0);
+    assert!(!split.code_split_while(&n, |tile, i| {
+        bits = tile
+            .ent
+            .enc
+            .semantic_bits_since(&tile.trial_cost_tables(), &mut cursor, bits);
+        last = i;
+        bits < limit
+    }));
+    assert!(last < 3);
+    let mut trial = fresh();
+    trial.trial_partition(n.bl, n.x8, n.y8, n.sz8, n.thr, n.lhb, false);
+    let actual = trial.ent.enc.take_semantic();
+    assert!(trial.ctx == reference.ctx);
+    assert_eq!(trial.ent.cdfs.skip_stats, reference.ent.cdfs.skip_stats);
+    assert_eq!(actual.ops, expected.ops);
+    assert_eq!(actual.cdef_point, expected.cdef_point);
+}
+
+#[test]
+fn whole32_trial_keeps_isolated_contours_and_respects_forced_partitions() {
+    let node = Node {
+        bl: 2,
+        x8: 0,
+        y8: 0,
+        sz8: 4,
+        thr: false,
+        lhb: false,
+    };
+    for bd in [8, 10, 12] {
+        // Alternating endpoints separated by 40 have standard deviation 20.
+        for (cells, step, dense) in [(7, 40, false), (8, 39, false), (8, 40, true)] {
+            let src = std::array::from_fn(|_| {
+                (0..32 * 32)
+                    .map(|i| {
+                        let cell = (i / 256) * 4 + (i % 32) / 8;
+                        if cell < cells && i % 2 == 1 {
+                            (step as u16) << (bd - 8)
+                        } else {
+                            0
+                        }
+                    })
+                    .collect()
+            });
+            let mut tile = LossyTile::new(Chroma::I444, 120, bd, 32, 32, &src, QmLevels::FLAT)
+                .with_speed(Speed::ExtraSlow);
+            tile.cfg.sparse_edges = true;
+            assert_eq!(tile.dense_contours32(0, 0), dense);
+            let choice = tile.decide_node(&node, NodeKind::Full, None);
+            assert_eq!(
+                choice,
+                if dense {
+                    NodeChoice::Part(Part16::Split)
+                } else {
+                    NodeChoice::Trial { skip_none: false }
+                }
+            );
+            assert_eq!(
+                tile.decide_node(&node, NodeKind::Full, Some(Part16::None)),
+                NodeChoice::Part(Part16::None)
+            );
+        }
+    }
+}
+
+#[test]
+fn fine_contour_trials_preserve_straight_edges_and_chroma_choices() {
+    let node = Node { bl: 3, x8: 2, y8: 2, sz8: 2, thr: false, lhb: false };
+    for bd in [8, 10, 12] {
+        let scale = 1u16 << (bd - 8);
+        for (count, step, prune) in [(3, 17, false), (4, 16, false), (4, 17, true)] {
+            let mut src = std::array::from_fn(|_| vec![0u16; 32 * 32]);
+            for i in 0..count {
+                src[0][(18 + i) * 32 + 18 + i] = step * scale;
+            }
+            for chroma in [Chroma::I420, Chroma::I422, Chroma::I444] {
+                let mut tile = LossyTile::new(chroma, 32, bd, 32, 32, &src, QmLevels::FLAT)
+                    .with_speed(Speed::ExtraSlow);
+                tile.cfg.sparse_edges = true;
+                tile.ctx.aq.enabled = true;
+                tile.ctx.aq.base_q = 32;
+                let full = if chroma == Chroma::I422 { 3 } else { 4 };
+                let n = if prune && chroma == Chroma::I420 { 2 } else { full };
+                assert_eq!(tile.trial_legs(&node, false).len(), n);
+                assert_eq!(tile.trial_legs(&node, true).len(), full - 1);
+                tile.ctx.aq.base_q = 120;
+                assert_eq!(tile.trial_legs(&node, false).len(), full);
+            }
+        }
+        for step in [95, 96] {
+            let mut src = std::array::from_fn(|_| vec![0u16; 32 * 32]);
+            for row in src[0].chunks_exact_mut(32) {
+                row[22..].fill(step * scale);
+            }
+            for chroma in [Chroma::I420, Chroma::I422, Chroma::I444] {
+                let mut tile = LossyTile::new(chroma, 32, bd, 32, 32, &src, QmLevels::FLAT)
+                    .with_speed(Speed::ExtraSlow);
+                tile.cfg.sparse_edges = true;
+                tile.ctx.aq.enabled = true;
+                tile.ctx.aq.base_q = 32;
+                assert!(!tile.prune_contour_trial(16, 16, 16));
+                assert_eq!(tile.prune_contour_trial(0, 0, 32), step == 96 && chroma != Chroma::I422);
+                tile.cfg.screen_frame = true;
+                assert!(!tile.prune_contour_trial(0, 0, 32));
+                tile.cfg.screen_frame = false;
+                tile.cfg.speed = Speed::Slow;
+                assert!(!tile.prune_contour_trial(0, 0, 32));
+            }
+        }
+    }
+}
+
+#[test]
+fn reused_snapshots_restore_nested_regions_and_palettes() {
+    for chroma in [Chroma::I420, Chroma::I422, Chroma::I444] {
+        let src = std::array::from_fn(|p| {
+            let len = if p == 0 {
+                1024
+            } else {
+                1024 >> (chroma.sub_x() + chroma.sub_y())
+            };
+            vec![128u16; len]
+        });
+        let mut tile = LossyTile::new(chroma, 120, 8, 32, 32, &src, QmLevels::FLAT)
+            .with_speed(Speed::ExtraSlow);
+        tile.ctx.a_palette[4] = vec![33, 51];
+        tile.ctx.l_palette_uv[4] = vec![8, 41, 135];
+        let original = tile.ctx.clone();
+        let parent = tile.trial_snapshot(0, 0, 4);
+        tile.ctx.a_palette[4].clear();
+        tile.ctx.l_palette_uv[4] = vec![11, 89];
+        tile.ctx.recon[0][16 * 32 + 16] = 57;
+        let partial = tile.ctx.clone();
+        let child = tile.trial_snapshot(2, 2, 2);
+        tile.ctx.a_palette[4].push(72);
+        tile.ctx.recon[0][16 * 32 + 16] = 77;
+        tile.trial_restore(2, 2, 2, &child);
+        assert!(tile.ctx == partial);
+        tile.trial_restore(0, 0, 4, &parent);
+        assert!(tile.ctx == original);
+        tile.run.snapshots.extend([child, parent]);
+        let small = tile.trial_snapshot(2, 2, 2);
+        let large = tile.trial_snapshot(0, 0, 4);
+        assert!(tile.run.snapshots.is_empty());
+        for (x, n, snap) in [(2, 2, small), (0, 4, large)] {
+            tile.ctx.a_palette[4].clear();
+            tile.ctx.l_palette_uv[4].clear();
+            for plane in &mut tile.ctx.recon {
+                *plane.last_mut().unwrap() = 197;
+            }
+            tile.ctx.maps.skip8[15] ^= true;
+            tile.trial_restore(x, x, n, &snap);
+            assert!(tile.ctx == original);
+        }
+    }
+}
+
+#[test]
+fn square_trial_shortcut_keeps_every_winning_rectangle() {
+    for pattern in 0..4 {
+        let src = std::array::from_fn(|p| {
+            (0..32 * 32)
+                .map(|i| {
+                    let (x, y) = (i % 32, i / 32);
+                    match pattern {
+                        0 => 128,
+                        1 => (x / 8 * 60 + p * 3) as u16,
+                        2 => (y / 8 * 60 + p * 3) as u16,
+                        _ => ((x * 17 + y * 31 + p * 41) % 251) as u16,
+                    }
+                })
+                .collect()
+        });
+        let tile = LossyTile::new(Chroma::I444, 120, 8, 32, 32, &src, QmLevels::FLAT)
+            .with_speed(Speed::ExtraSlow);
+        let equivalent = |p| if p == Part16::Split { Part16::None } else { p };
+        for (x, y) in [(0, 0), (2, 0), (0, 2), (2, 2)] {
+            let pick = |shortcut| tile.rd_choice_16_inner(x, y, y == 0, x == 0, shortcut).0;
+            assert_eq!(equivalent(pick(true)), equivalent(pick(false)));
+        }
+    }
+}
+
+#[test]
+fn contour_trials_respect_speed_and_screen_tools() {
+    let src = std::array::from_fn(|_| vec![128u16; 32 * 32]);
+    let mut tile = LossyTile::new(Chroma::I444, 120, 8, 32, 32, &src, QmLevels::FLAT);
+    tile.cfg.sparse_edges = true;
+    tile.cfg.speed = Speed::Fast;
+    assert!(!tile.trial_level_on(2));
+    tile.cfg.speed = Speed::Medium;
+    assert!(tile.trial_level_on(2));
+    assert!(!tile.trial_level_on(4));
+    assert!(!tile.trial_src_gate(0, 0, 16));
+    tile.cfg.speed = Speed::Slow;
+    assert!(tile.trial_level_on(4));
+    tile.cfg.screen_frame = true;
+    assert!(!tile.trial_level_on(2));
+    tile.cfg.screen_frame = false;
+    tile.cfg.allow_intrabc = true;
+    assert!(!tile.trial_level_on(2));
+}
+
+#[test]
+fn tx4_trials_price_progressive_contexts_and_restore_them_even_on_early_exit() {
+    // A flat source at the origin produces zero residuals. Start with
+    // nonzero coefficient neighbours so each coded zero changes the next
+    // TX's skip context: 6 at the corner, 3 on the edges, 1 inside.
+    let src = std::array::from_fn(|_| vec![128; 16 * 16]);
+    let mut tile = LossyTile::new(Chroma::I444, 120, 8, 16, 16, &src, QmLevels::FLAT);
+    tile.ctx.recon[0].fill(23);
+    tile.ctx.a_coef[0].fill(0x84);
+    tile.ctx.l_coef[0].fill(4);
+    let before = tile.ctx.recon[0].clone();
+    let lam = tile.trellis_lambda();
+    let mlam = tile.mlam();
+    let [inside, edge, corner] = [1, 3, 6].map(|ctx| {
+        let bits = cdf_cost(&tile.dcdf().txb_skip[0][ctx], 1);
+        assert_eq!(tile.luma_bits_1d_4x4(&[0; 16], true, ctx, 0, DC_PRED), bits);
+        bits
+    });
+    let bits = corner + edge + edge + inside;
+    let depth = tile.tx_depth_bits(0, 0, 8, 8, 1);
+    let tie = rd_cost_i64(0, mlam, bits + depth);
+    for bound in [0.0, rd_cost_i64(0, mlam, corner + edge + depth), tie, tie.next_up()] {
+        let result = tile.split4tx_try(0, 0, DC_PRED, 0, false, false, lam, mlam, bound);
+        assert_eq!(result.is_some(), bound > tie);
+        if let Some((_, _, sse, rate, _)) = result {
+            assert_eq!((sse, rate), (0, bits));
+        }
+        assert_eq!(tile.ctx.recon[0], before);
+        assert_eq!(tile.ctx.a_coef[0], [0x84; 4]);
+        assert_eq!(tile.ctx.l_coef[0], [4; 4]);
+    }
+
+    let depth = tile.tx_depth_bits(0, 0, 16, 16, 2);
+    let cost = |n| {
+        let bits = (0..n).fold(0.0, |sum, i| {
+            sum + match (i % 4, i / 4) {
+                (0, 0) => corner,
+                (0, _) | (_, 0) => edge,
+                _ => inside,
+            }
+        });
+        rd_cost_i64(0, mlam, bits + depth)
+    };
+    let tie = cost(16);
+    for bound in [0.0, cost(4), tie, tie.next_up()] {
+        let result = tile.split16_depth2_try(0, 0, DC_PRED, 0, false, false, lam, mlam, bound);
+        assert_eq!(result.is_some(), bound > tie);
+        assert_eq!(tile.ctx.recon[0], before);
+        assert_eq!(tile.ctx.a_coef[0], [0x84; 4]);
+        assert_eq!(tile.ctx.l_coef[0], [4; 4]);
+    }
+}
+
+#[test]
+fn bounded_tx_splits_restore_recon_and_contexts() {
+    let src = std::array::from_fn(|_| vec![128; 32 * 32]);
+    let mut tile = LossyTile::new(Chroma::I444, 120, 8, 32, 32, &src, QmLevels::FLAT);
+    tile.ctx.recon[0].fill(23);
+    tile.ctx.a_coef[0].fill(0x80);
+    tile.ctx.l_coef[0].fill(0);
+    let before = tile.ctx.recon[0].clone();
+    let lam = tile.trellis_lambda();
+    let mlam = tile.mlam();
+    let depth_bits = tile.tx_depth_bits(0, 0, 16, 16, 1);
+    let mode_bits = tile.luma_intra_syntax_bits(0, 0, 16, 16, DC_PRED, 0);
+    let full = tile
+        .split16_luma_try(
+            0,
+            0,
+            DC_PRED,
+            0,
+            false,
+            false,
+            lam,
+            mlam,
+            Split16Bound::Banding(0),
+        )
+        .unwrap();
+    let tie = rd_cost_i64(full.sse, mlam, full.bits + depth_bits + mode_bits);
+    for best in [0.0, 0.6 * tie, tie, tie.next_up()] {
+        let bound = Split16Bound::Rd {
+            best,
+            depth_bits,
+            mode_bits,
+        };
+        let trial = tile.split16_luma_try(0, 0, DC_PRED, 0, false, false, lam, mlam, bound);
+        assert_eq!(trial.is_some(), best > tie);
+        if let Some(result) = trial {
+            assert_eq!(result, full);
+        }
+        assert_eq!(tile.ctx.recon[0], before);
+        assert_eq!(tile.ctx.a_coef[0], [0x80; 8]);
+        assert_eq!(tile.ctx.l_coef[0], [0; 8]);
+    }
+    // With a flat source all sixteen TX8s code only their skip bit.
+    let skip = tile.luma_bits_ctx_bounded(
+        &[0; 64],
+        &SCAN_8X8,
+        8,
+        0,
+        0,
+        DC_PRED,
+        1,
+        1,
+        0,
+        f32::INFINITY,
+    );
+    assert_eq!(tile.luma_bits_1d_8x8(&[0; 64], true, 1, 0, DC_PRED), skip);
+    let depth = tile.tx_depth_bits(0, 0, 32, 32, 2);
+    let cost = |n| rd_cost_i64(0, mlam, (0..n).fold(0.0, |sum, _| sum + skip) + depth);
+    let tie = cost(16);
+    for best in [0.0, cost(4), tie, tie.next_up()] {
+        let trial = tile.split32_depth2_try(0, 0, DC_PRED, 0, false, false, lam, mlam, best);
+        assert_eq!(trial.is_some(), best > tie);
+        assert_eq!(tile.ctx.recon[0], before);
+        assert_eq!(tile.ctx.a_coef[0], [0x80; 8]);
+        assert_eq!(tile.ctx.l_coef[0], [0; 8]);
+    }
 }

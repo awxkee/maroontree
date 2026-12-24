@@ -50,12 +50,124 @@ pub(crate) fn get_lo_ctx_2d(
     off: &[[u32; 5]; 5],
     stride: usize,
 ) -> (usize, u32) {
-    let g = |dx: usize, dy: usize| levels[(x + dx) * stride + (y + dy)] as u32;
-    let hi_mag = g(0, 1) + g(1, 0) + g(1, 1);
-    let mag = hi_mag + g(0, 2) + g(2, 0);
-    let offset = off[y.min(4)][x.min(4)];
-    let ctx = offset + if mag > 512 { 4 } else { (mag + 64) >> 7 };
+    lo_ctx_at(levels, x * stride + y, stride, off[y.min(4)][x.min(4)])
+}
+
+#[inline(always)]
+fn lo_ctx_at(levels: &[u8], p: usize, stride: usize, offset: u32) -> (usize, u32) {
+    let g = |delta: usize| levels[p + delta] as u32;
+    let hi_mag = g(1) + g(stride) + g(stride + 1);
+    let mag = hi_mag + g(2) + g(2 * stride);
+    let ctx = offset + ((mag + 64) >> 7).min(4);
     (ctx as usize, hi_mag)
+}
+
+/// Position-only parts of both AC contexts. The rate walk and trellis
+/// repeatedly visit the same transform shapes with different level maps.
+#[derive(Clone, Copy)]
+pub(crate) struct CoefPosition {
+    offset: u8,
+    pub(crate) br: u8,
+}
+
+impl CoefPosition {
+    #[inline(always)]
+    pub(crate) fn contexts(self, levels: &[u8], pos: usize, stride: usize) -> (usize, usize) {
+        let (ctx, hi_mag) = self.base_context(levels, pos, stride);
+        (ctx, self.br_context(hi_mag))
+    }
+
+    #[inline(always)]
+    pub(crate) fn base_context(self, levels: &[u8], pos: usize, stride: usize) -> (usize, u32) {
+        lo_ctx_at(levels, pos, stride, self.offset as u32)
+    }
+
+    #[inline(always)]
+    pub(crate) fn br_context(self, hi_mag: u32) -> usize {
+        let mag = hi_mag & 63;
+        self.br as usize + ((mag + 1) >> 1).min(6) as usize
+    }
+}
+
+/// Indexed by column-major coefficient index, independent of scan order
+/// and of the optional zero padding between columns in the trellis.
+pub(crate) fn coef_positions(w: usize, h: usize) -> &'static [CoefPosition] {
+    const fn build<const N: usize>(h: usize) -> [CoefPosition; N] {
+        let w = N / h;
+        let off = if w < h {
+            &LO_CTX_OFF_WLH
+        } else if w > h {
+            &LO_CTX_OFF_WGH
+        } else {
+            &LO_CTX_OFF
+        };
+        let mut positions = [CoefPosition { offset: 0, br: 0 }; N];
+        let mut rc = 1;
+        while rc < N {
+            let (x, y) = (rc / h, rc % h);
+            positions[rc] = CoefPosition {
+                offset: off[if y > 4 { 4 } else { y }][if x > 4 { 4 } else { x }] as u8,
+                br: if (x | y) > 1 { 14 } else { 7 },
+            };
+            rc += 1;
+        }
+        positions
+    }
+    match (w, h) {
+        (4, 4) => &const { build::<16>(4) },
+        (4, 8) => &const { build::<32>(8) },
+        (8, 4) => &const { build::<32>(4) },
+        (4, 16) => &const { build::<64>(16) },
+        (8, 8) => &const { build::<64>(8) },
+        (16, 4) => &const { build::<64>(4) },
+        (8, 16) => &const { build::<128>(16) },
+        (16, 8) => &const { build::<128>(8) },
+        (8, 32) => &const { build::<256>(32) },
+        (16, 16) => &const { build::<256>(16) },
+        (32, 8) => &const { build::<256>(8) },
+        (16, 32) => &const { build::<512>(32) },
+        (32, 16) => &const { build::<512>(16) },
+        (32, 32) => &const { build::<1024>(32) },
+        _ => unreachable!("unsupported transform shape {w}x{h}"),
+    }
+}
+
+#[test]
+fn precomputed_ac_contexts_match_coefficient_coder() {
+    for w in [4usize, 8, 16, 32] {
+        for h in [4usize, 8, 16, 32] {
+            if w.max(h) > 4 * w.min(h) {
+                continue;
+            }
+            let positions = coef_positions(w, h);
+            assert_eq!(positions.len(), w * h);
+            let off = if w < h {
+                &LO_CTX_OFF_WLH
+            } else if w > h {
+                &LO_CTX_OFF_WGH
+            } else {
+                &LO_CTX_OFF
+            };
+            for stride in [h, h + 2] {
+                let mut levels = vec![0; (w + 2) * (h + 2)];
+                for rc in 0..w * h {
+                    levels[(rc / h) * stride + rc % h] =
+                        level_byte(((rc * 31 + rc / 7) % 19) as u32);
+                }
+                for (rc, pos) in positions.iter().enumerate().skip(1) {
+                    let (x, y) = (rc / h, rc % h);
+                    let (ctx, hi_mag) = get_lo_ctx_2d(&levels, x, y, off, stride);
+                    let mag = hi_mag & 63;
+                    let br = (if (x | y) > 1 { 14 } else { 7 })
+                        + if mag > 12 { 6 } else { (mag + 1) >> 1 };
+                    assert_eq!(
+                        pos.contexts(&levels, x * stride + y, stride),
+                        (ctx, br as usize)
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[inline]

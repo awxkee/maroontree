@@ -35,16 +35,9 @@ use crate::av2::fdct::{
 use std::arch::aarch64::*;
 use std::cell::RefCell;
 
-struct FdctScratch {
-    buf: Box<[i32; 4096]>,
-    coeff: Box<[i32; 4096]>,
-}
-
+// At most 64 input columns with 32 retained vertical frequencies each.
 thread_local! {
-    static FDCT_SCRATCH: RefCell<FdctScratch> = RefCell::new(FdctScratch {
-        buf: Box::new([0; 4096]),
-        coeff: Box::new([0; 4096]),
-    });
+    static FDCT_SCRATCH: RefCell<Box<[i32; 64 * 32]>> = RefCell::new(Box::new([0; 64 * 32]));
 }
 
 #[inline]
@@ -67,16 +60,6 @@ fn load4(src: &[i32], line: usize, j: usize, k: usize) -> int32x4_t {
 
 #[inline]
 #[target_feature(enable = "neon")]
-fn madd_n(acc: int32x4_t, v: int32x4_t, c: i32) -> int32x4_t {
-    if c == 0 {
-        acc
-    } else {
-        vaddq_s32(acc, vmulq_n_s32(v, c))
-    }
-}
-
-#[inline]
-#[target_feature(enable = "neon")]
 fn dot_i8<const N: usize>(
     v: &[int32x4_t; N],
     kernel: &[i8],
@@ -85,8 +68,19 @@ fn dot_i8<const N: usize>(
 ) -> int32x4_t {
     let mut acc = vdupq_n_s32(0);
     let row = &kernel[row * width..row * width + N];
+    // Split TX64's long odd-row dot product into independent chains.
+    // NEON multiply-adds wrap modulo 2^32, so regrouping is exact.
+    if N == 32 {
+        let mut a = [acc; 4];
+        for (x, w) in v.as_chunks::<4>().0.iter().zip(row.as_chunks::<4>().0) {
+            for i in 0..4 {
+                a[i] = vmlaq_n_s32(a[i], x[i], w[i] as i32);
+            }
+        }
+        return vaddq_s32(vaddq_s32(a[0], a[1]), vaddq_s32(a[2], a[3]));
+    }
     for i in 0..N {
-        acc = madd_n(acc, v[i], row[i] as i32);
+        acc = vmlaq_n_s32(acc, v[i], row[i] as i32);
     }
     acc
 }
@@ -137,15 +131,9 @@ fn transpose_4x4_i32(r: [int32x4_t; 4]) -> [int32x4_t; 4] {
 /// by the next 1-D pass.
 #[inline]
 #[target_feature(enable = "neon")]
-fn transpose_store<const N: usize>(
-    dst: &mut [i32],
-    j: usize,
-    coeff: &[int32x4_t; N],
-    valid: usize,
-) {
-    debug_assert!(valid <= N && valid.is_multiple_of(4));
+fn transpose_store<const N: usize>(dst: &mut [i32], j: usize, coeff: &[int32x4_t; N]) {
     let dst = dst.as_mut_ptr();
-    for freq in (0..valid).step_by(4) {
+    for freq in (0..N).step_by(4) {
         let rows = transpose_4x4_i32([
             coeff[freq],
             coeff[freq + 1],
@@ -267,15 +255,20 @@ fn fdct32_1d(src: &[i32], shift: i32, line: usize, j: usize) -> [int32x4_t; 32] 
     for row in (2..32).step_by(4) {
         out[row] = dot_shift(shift, &d, &DCT32_FWD_KERNEL, row, 32);
     }
-    for row in (1..32).step_by(2) {
-        out[row] = dot_shift(shift, &b, &DCT32_FWD_KERNEL, row, 32);
+    // Keeping each odd row constant lets the compiler fold the
+    // matrix entries instead of loading 16 weights per output.
+    macro_rules! odd_rows {
+        ($($r:literal),+) => {
+            $(out[$r] = dot_shift(shift, &b, &DCT32_FWD_KERNEL, $r, 32);)+
+        };
     }
+    odd_rows!(1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31);
     out
 }
 
+/// Only the lower 32 frequencies of a TX64 are coded.
 #[target_feature(enable = "neon")]
-fn fdct64_1d(src: &[i32], shift: i32, line: usize, zero_line: usize, j: usize) -> [int32x4_t; 64] {
-    let top = if zero_line != 0 { 32 } else { 64 };
+fn fdct64_1d(src: &[i32], shift: i32, line: usize, j: usize) -> [int32x4_t; 32] {
     let z = vdupq_n_s32(0);
     let mut a = [z; 32];
     let mut b = [z; 32];
@@ -305,55 +298,43 @@ fn fdct64_1d(src: &[i32], shift: i32, line: usize, zero_line: usize, j: usize) -
     }
     let i0 = [vaddq_s32(g[0], g[3]), vaddq_s32(g[1], g[2])];
     let u0 = [vsubq_s32(g[0], g[3]), vsubq_s32(g[1], g[2])];
-    let mut out = [z; 64];
+    let mut out = [z; 32];
     out[0] = dot_shift(shift, &i0, &DCT64_FWD_KERNEL, 0, 64);
     out[16] = dot_shift(shift, &u0, &DCT64_FWD_KERNEL, 16, 64);
-    if top == 64 {
-        out[32] = dot_shift(shift, &i0, &DCT64_FWD_KERNEL, 32, 64);
-        out[48] = dot_shift(shift, &u0, &DCT64_FWD_KERNEL, 48, 64);
-    }
-    for row in (8..top).step_by(16) {
+    for row in (8..32).step_by(16) {
         out[row] = dot_shift(shift, &h, &DCT64_FWD_KERNEL, row, 64);
     }
-    for row in (4..top).step_by(8) {
+    for row in (4..32).step_by(8) {
         out[row] = dot_shift(shift, &f, &DCT64_FWD_KERNEL, row, 64);
     }
-    for row in (2..top).step_by(4) {
+    for row in (2..32).step_by(4) {
         out[row] = dot_shift(shift, &d, &DCT64_FWD_KERNEL, row, 64);
     }
-    for row in (1..top).step_by(2) {
+    for row in (1..32).step_by(2) {
         out[row] = dot_shift(shift, &b, &DCT64_FWD_KERNEL, row, 64);
     }
     out
 }
 
-#[inline]
 #[target_feature(enable = "neon")]
-fn fdct_batch(
-    n: usize,
-    src: &[i32],
-    dst: &mut [i32],
-    shift: i32,
-    line: usize,
-    zero: usize,
-    j: usize,
-) {
-    let valid = if n == 64 && zero != 0 { 32 } else { n };
-    match n {
-        4 => transpose_store(dst, j, &fdct4_1d(src, shift, line, j), valid),
-        8 => transpose_store(dst, j, &fdct8_1d(src, shift, line, j), valid),
-        16 => transpose_store(dst, j, &fdct16_1d(src, shift, line, j), valid),
-        32 => transpose_store(dst, j, &fdct32_1d(src, shift, line, j), valid),
-        64 => transpose_store(dst, j, &fdct64_1d(src, shift, line, zero, j), valid),
-        _ => unreachable!("unsupported 1D size {n}"),
+fn fdct_1d_n(n: usize, src: &[i32], dst: &mut [i32], shift: i32, line: usize) {
+    // Each batch reads four adjacent samples in each input row and
+    // writes four packed rows of min(n, 32) frequencies.
+    assert!(line.is_multiple_of(4) && src.len() >= n * line && dst.len() >= n.min(32) * line);
+    macro_rules! pass {
+        ($kernel:ident) => {
+            for j in (0..line).step_by(4) {
+                transpose_store(dst, j, &$kernel(src, shift, line, j));
+            }
+        };
     }
-}
-
-#[target_feature(enable = "neon")]
-fn fdct_1d_n(n: usize, src: &[i32], dst: &mut [i32], shift: i32, line: usize, zero: usize) {
-    debug_assert!(line.is_multiple_of(4));
-    for j in (0..line).step_by(4) {
-        fdct_batch(n, src, dst, shift, line, zero, j);
+    match n {
+        4 => pass!(fdct4_1d),
+        8 => pass!(fdct8_1d),
+        16 => pass!(fdct16_1d),
+        32 => pass!(fdct32_1d),
+        64 => pass!(fdct64_1d),
+        _ => unreachable!("unsupported 1D size {n}"),
     }
 }
 
@@ -380,22 +361,15 @@ fn scale_rect2_in_place(out: &mut [i32]) {
 #[target_feature(enable = "neon")]
 pub(crate) fn fdct_rect_neon(resid: &[i32], w: usize, h: usize, out: &mut [i32]) -> usize {
     let (s1, s2) = fwd_shifts(w, h);
-    let zh = if h > 32 { 32 } else { 0 };
-    let zw = if w > 32 { 32 } else { 0 };
     let (cw, ch) = (w.min(32), h.min(32));
-
+    // TX64 codes only the first 32 frequencies of each 64-point axis.
+    // Pack the first pass at stride ch so we transform only retained
+    // rows in the second pass and write its result directly to out.
     FDCT_SCRATCH.with(|cell| {
-        let s = &mut *cell.borrow_mut();
-        fdct_1d_n(h, resid, &mut s.buf[..w * h], s1, w, zh);
-        fdct_1d_n(w, &s.buf[..w * h], &mut s.coeff[..w * h], s2, h, zw);
-        for (dst_row, src_row) in out[..cw * ch]
-            .chunks_exact_mut(cw)
-            .zip(s.coeff.chunks_exact(w).take(ch))
-        {
-            dst_row.copy_from_slice(&src_row[..cw]);
-        }
+        let buf = &mut cell.borrow_mut()[..w * ch];
+        fdct_1d_n(h, resid, buf, s1, w);
+        fdct_1d_n(w, buf, &mut out[..cw * ch], s2, ch);
     });
-
     let n = cw * ch;
     if (w.trailing_zeros() + h.trailing_zeros()) & 1 == 1 {
         scale_rect2_in_place(&mut out[..n]);

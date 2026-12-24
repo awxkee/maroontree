@@ -268,6 +268,219 @@ fn fdct64_1d(
     }
 }
 
+/// A spatially constant integer residual has only one nonzero DCT
+/// coefficient. The DC row is 64 for every size. Preserve both transform
+/// rounds and the rectangular rescaling, including on reduced TX64 grids.
+pub(super) fn constant_dct_dc(v: i32, w: usize, h: usize) -> i32 {
+    let (s1, s2) = fwd_shifts(w, h);
+    let pass = |x: i32, len: usize, shift: i32| {
+        x.wrapping_mul(64 * len as i32)
+            .wrapping_add(1 << (shift - 1))
+            >> shift
+    };
+    let dc = pass(pass(v, h, s1), w, s2);
+    if (w.trailing_zeros() + h.trailing_zeros()) & 1 == 1 {
+        ((dc as i64 * 5793 + 2048) >> 12) as i32
+    } else {
+        dc
+    }
+}
+
+#[inline]
+pub(super) fn quantized_level(pr: f32, th: f32, dz: f32) -> f32 {
+    let a = pr.abs();
+    if a >= th {
+        pr.signum() * (a + (dz - 0.5)).max(0.0).round()
+    } else {
+        0.0
+    }
+}
+
+// The legacy 32x32 scan stores transposed coefficient offsets. Convert
+// these to the forward transform's row-major order once at compile time.
+static RASTER32: [u16; 1024] = {
+    let mut out = [0; 1024];
+    let mut i = 0;
+    while i < out.len() {
+        let rc = crate::av2::tables::SCAN[i];
+        out[i] = (rc & 31) * 32 + (rc >> 5);
+        i += 1;
+    }
+    out
+};
+
+#[cfg(any(
+    all(target_arch = "aarch64", feature = "neon", target_feature = "neon"),
+    all(target_arch = "x86_64", feature = "avx")
+))]
+mod quant_simd {
+    use std::cell::RefCell;
+
+    // Keep two scan-ordered QM rows per shape for alternating luma/chroma
+    // projections. The division still uses the original integer weights.
+    #[derive(Default)]
+    struct ScanWeights {
+        indices: Vec<u16>,
+        rows: [(&'static [u8], Vec<f32>); 2],
+    }
+
+    impl ScanWeights {
+        fn get(&mut self, indices: &[u16], table: &'static [u8], w: usize) -> &[f32] {
+            // Callers may supply temporary scans. Compare the offsets by
+            // value. Only the immutable, static QM rows use pointer identity.
+            if self.indices != indices {
+                self.indices.clear();
+                self.indices.extend_from_slice(indices);
+                self.rows[0].0 = &[];
+                self.rows[1].0 = &[];
+            }
+            if !std::ptr::eq(self.rows[0].0, table) {
+                self.rows.swap(0, 1);
+                if !std::ptr::eq(self.rows[0].0, table) {
+                    let h = table.len() / w;
+                    let weights = &mut self.rows[0].1;
+                    weights.clear();
+                    weights.extend(indices.iter().map(|&i| {
+                        let i = i as usize;
+                        table[(i % w) * h + i / w] as f32
+                    }));
+                    self.rows[0].0 = table;
+                }
+            }
+            &self.rows[0].1
+        }
+    }
+
+    thread_local! {
+        static WEIGHTS: RefCell<[ScanWeights; 16]> = RefCell::new(Default::default());
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[inline]
+    fn run(
+        coeff: &[i32],
+        indices: &[u16],
+        weights: Option<&[f32]>,
+        inv_q: f32,
+        dz: f32,
+        lev: &mut Vec<f32>,
+        prm: &mut Vec<f32>,
+    ) {
+        use std::arch::aarch64::*;
+
+        let n = indices.len();
+        assert!(n.is_multiple_of(4));
+        lev.clear();
+        prm.clear();
+        lev.reserve(n);
+        prm.reserve(n);
+        // SAFETY: NEON is enabled. Both vectors have capacity >= n. Each
+        // iteration initializes four consecutive floats, with no remainder.
+        // Publish their lengths only after the last store.
+        unsafe {
+            let bias = vdupq_n_f32(dz - 0.5);
+            let sign = vdupq_n_u32(1 << 31);
+            for (i, group) in indices.as_chunks::<4>().0.iter().enumerate() {
+                let values = group.map(|idx| coeff[idx as usize]);
+                let x = vcvtq_f32_s32(vld1q_s32(values.as_ptr()));
+                // Keep both products and the division in scalar order.
+                let mut pr = vmulq_n_f32(x, inv_q);
+                if let Some(w) = weights {
+                    let k = &w.as_chunks::<4>().0[i];
+                    pr = vdivq_f32(vmulq_n_f32(pr, 32.0), vld1q_f32(k.as_ptr()));
+                }
+                let a = vabsq_f32(pr);
+                // Round ties away from zero and retain the sign of -0.
+                let rounded = vrndaq_f32(vmaxq_f32(vaddq_f32(a, bias), vdupq_n_f32(0.0)));
+                vst1q_f32(prm.as_mut_ptr().add(4 * i), a);
+                vst1q_f32(lev.as_mut_ptr().add(4 * i), vbslq_f32(sign, pr, rounded));
+            }
+            lev.set_len(n);
+            prm.set_len(n);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn run(
+        coeff: &[i32],
+        indices: &[u16],
+        weights: Option<&[f32]>,
+        inv_q: f32,
+        dz: f32,
+        lev: &mut Vec<f32>,
+        prm: &mut Vec<f32>,
+    ) {
+        use std::arch::x86_64::*;
+
+        let n = indices.len();
+        assert!(n.is_multiple_of(8));
+        assert!(weights.is_none_or(|w| w.len() == n));
+        lev.clear();
+        prm.clear();
+        lev.reserve(n);
+        prm.reserve(n);
+        let len = _mm256_set1_epi32(coeff.len().min(i32::MAX as usize) as i32);
+        let scale = _mm256_set1_ps(inv_q);
+        let bias = _mm256_set1_ps(dz - 0.5);
+        let sign = _mm256_set1_ps(-0.0);
+        // SAFETY: Check all eight unsigned offsets before each gather. The
+        // stores initialize exactly n reserved floats in each output vector.
+        unsafe {
+            for (i, group) in indices.as_chunks::<8>().0.iter().enumerate() {
+                let idx = _mm256_cvtepu16_epi32(_mm_loadu_si128(group.as_ptr().cast()));
+                assert!(_mm256_movemask_epi8(_mm256_cmpgt_epi32(len, idx)) == -1);
+                let x = _mm256_i32gather_epi32::<4>(coeff.as_ptr(), idx);
+                let mut pr = _mm256_mul_ps(_mm256_cvtepi32_ps(x), scale);
+                if let Some(w) = weights {
+                    let k = _mm256_loadu_ps(w.as_chunks::<8>().0[i].as_ptr());
+                    pr = _mm256_div_ps(_mm256_mul_ps(pr, _mm256_set1_ps(32.0)), k);
+                }
+                let a = _mm256_andnot_ps(sign, pr);
+                let biased = _mm256_max_ps(_mm256_add_ps(a, bias), _mm256_setzero_ps());
+                // Round ties away from zero without adding 0.5 to the
+                // preceding float. Restore the sign even when rounded to 0.
+                let whole = _mm256_floor_ps(biased);
+                let frac = _mm256_sub_ps(biased, whole);
+                let up = _mm256_cmp_ps::<_CMP_GE_OQ>(frac, _mm256_set1_ps(0.5));
+                let rounded = _mm256_add_ps(whole, _mm256_and_ps(up, _mm256_set1_ps(1.0)));
+                let level = _mm256_or_ps(_mm256_and_ps(sign, pr), rounded);
+                _mm256_storeu_ps(prm.as_mut_ptr().add(8 * i), a);
+                _mm256_storeu_ps(lev.as_mut_ptr().add(8 * i), level);
+            }
+            lev.set_len(n);
+            prm.set_len(n);
+        }
+    }
+
+    #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn quantize(
+        coeff: &[i32],
+        n: usize,
+        indices: &[u16],
+        qm: Option<&'static [u8]>,
+        inv_q: f32,
+        dz: f32,
+        lev: &mut Vec<f32>,
+        prm: &mut Vec<f32>,
+    ) {
+        if let Some(t) = qm {
+            let h = t.len() / n;
+            // QM widths and heights are 4, 8, 16 or 32.
+            let slot = 4 * (n.ilog2() - 2) + (h.ilog2() - 2);
+            WEIGHTS.with(|cell| {
+                let mut rows = cell.borrow_mut();
+                let weights = rows[slot as usize].get(indices, t, n);
+                run(coeff, indices, Some(weights), inv_q, dz, lev, prm);
+            });
+        } else {
+            run(coeff, indices, None, inv_q, dz, lev, prm);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn quantize_to_levels(
     coeff: &[i32],
@@ -285,19 +498,32 @@ pub(crate) fn quantize_to_levels(
     // Dead-zone quantizer: round with a bias < 0.5 toward zero (AV1/AV2 use ~0.36 for AC),
     // instead of round-to-nearest. Zeros more small coefficients, cutting rate at matched
     // distortion. `dz` = 0.5 is plain round-to-nearest (see `Basis::dz`).
-    lev.clear();
-    lev.resize(scan.len(), 0.0);
-    prm.clear();
-    prm.resize(scan.len(), 0.0);
     // Width-w AVM scans (rc=row*cw+col) index the row-major fdct out directly;
     // legacy stride-32 scans (rc=col*32+row) use the old decode.
-    let wscan = !scan.is_empty() && scan.get(1).is_some_and(|&v| v as usize == n);
+    let scan = if n == 32 && std::ptr::eq(scan, crate::av2::tables::SCAN.as_slice()) {
+        RASTER32.as_slice()
+    } else if n == 4 && std::ptr::eq(scan, crate::av2::coder::SCAN4X4_LOSSY_PACKED.as_slice()) {
+        crate::av2::coder::SCAN4X4_LOSSY.as_slice()
+    } else {
+        scan
+    };
+    let wscan = scan.get(1).is_some_and(|&v| v as usize == n);
     // Quantization matrix: coefficient (row, col) quantizes at qstep * w / 32.
     let ch = scan.len() / n.max(1);
     let qm = crate::av2::qm::weights(n, ch);
     // The TU widths are powers of two: (idx % n, idx / n) as mask and shift.
     let pow2 = n.is_power_of_two();
     let (mask, sh) = (n.wrapping_sub(1), n.trailing_zeros());
+    #[cfg(all(target_arch = "aarch64", feature = "neon", target_feature = "neon"))]
+    if th == 0.0 && wscan && scan.len().is_multiple_of(4) {
+        return quant_simd::quantize(coeff, n, scan, qm, inv_q, dz, lev, prm);
+    }
+    #[cfg(all(target_arch = "x86_64", feature = "avx"))]
+    if th == 0.0 && wscan && scan.len().is_multiple_of(8) && std::is_x86_feature_detected!("avx2") {
+        return unsafe { quant_simd::quantize(coeff, n, scan, qm, inv_q, dz, lev, prm) };
+    }
+    lev.resize(scan.len(), 0.0);
+    prm.resize(scan.len(), 0.0);
     for ((&rc, prm), lev) in scan.iter().zip(prm.iter_mut()).zip(lev.iter_mut()) {
         let rc = rc as usize;
         let idx = if wscan { rc } else { (rc & 31) * n + (rc >> 5) };
@@ -312,11 +538,8 @@ pub(crate) fn quantize_to_levels(
             }
             None => coeff[idx] as f32 * inv_q,
         };
-        let a = pr.abs();
-        *prm = a;
-        if a >= th {
-            *lev = pr.signum() * (a + (dz - 0.5)).max(0.0).round();
-        }
+        *prm = pr.abs();
+        *lev = quantized_level(pr, th, dz);
     }
 }
 
@@ -739,6 +962,79 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn quantization_matches_scalar_bits() {
+        use crate::av2::{qm, tables};
+        let (mut lev, mut prm) = (Vec::new(), Vec::new());
+        let mut alternate = tables::SCAN8X8;
+        alternate[2..].reverse();
+        for (w, scan) in [
+            (32, tables::SCAN.as_slice()),
+            (16, &tables::SCAN16X32),
+            (32, &tables::SCAN32X16),
+            (8, &tables::SCAN8X8),
+            (8, &alternate),
+            (8, &tables::SCAN8X8),
+            (4, &crate::av2::coder::SCAN4X4_LOSSY_PACKED),
+        ] {
+            let h = scan.len() / w;
+            let mut coeff = residual_case(w, h, 5);
+            coeff[..8].copy_from_slice(&[0, 1, -1, 4, -4, 12, -12, 15]);
+            for (level, q, dz, th, chroma) in [
+                (15, 64, 0.5, 0.0, false),
+                (5, 77, 0.45, 0.0, false),
+                (5, 77, 0.45, 0.0, true),
+                (5, 77, 0.45, 0.0, false),
+                (7, 93, 0.4, 0.0, false),
+                (5, 77, 0.45, 1.0, false),
+            ] {
+                let _scope = qm::QmScope::new(level, level);
+                qm::set_chroma(chroma);
+                quantize_to_levels(&coeff, w, q, 8.0, th, scan, dz, &mut lev, &mut prm);
+                let weights = qm::weights(w, h);
+                for (k, &rc) in scan.iter().enumerate() {
+                    let r = rc as usize;
+                    let i = if scan[1] as usize == w {
+                        r
+                    } else {
+                        (r & 31) * w + (r >> 5)
+                    };
+                    let mut pr = coeff[i] as f32 * (8.0 / q as f32);
+                    if let Some(t) = weights {
+                        pr = pr * 32.0 / t[(i % w) * h + i / w] as f32;
+                    }
+                    let a = pr.abs();
+                    let l = if a >= th {
+                        pr.signum() * (a + (dz - 0.5)).max(0.0).round()
+                    } else {
+                        0.0
+                    };
+                    assert_eq!(prm[k].to_bits(), a.to_bits(), "{w}x{h} magnitude {k}");
+                    assert_eq!(lev[k].to_bits(), l.to_bits(), "{w}x{h} level {k}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn quantization_rounds_half_away_from_zero() {
+        use crate::av2::qm;
+
+        let _scope = qm::QmScope::new(qm::QM_FLAT, qm::QM_FLAT);
+        let scan = &crate::av2::coder::SCAN4X4_LOSSY;
+        let big = (1 << 24) + 2;
+        let coeff = [1, -1, 3, -3, 5, -5, 7, -7, 9, -9, 2, -2, 0, 31, big, -big];
+        let (mut lev, mut prm) = (Vec::new(), Vec::new());
+        for scale in [0.5f32.next_down(), 0.5, 0.5f32.next_up()] {
+            quantize_to_levels(&coeff, 4, 1, scale, 0.0, scan, 0.5, &mut lev, &mut prm);
+            for (i, &rc) in scan.iter().enumerate() {
+                let pr = coeff[rc as usize] as f32 * scale;
+                assert_eq!(prm[i].to_bits(), pr.abs().to_bits());
+                assert_eq!(lev[i].to_bits(), pr.round().to_bits(), "round({pr})");
+            }
+        }
     }
 
     #[test]

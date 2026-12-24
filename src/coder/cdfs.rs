@@ -52,45 +52,48 @@ pub(crate) fn skip_stats_sub(a: &SkipStats, b: &SkipStats) -> SkipStats {
     out
 }
 
-/// Deterministic all-zero statistics available to the decision of SB `(row, col)`:
-/// every SB the wavefront guarantees finished (left, top and above-right
-/// dependencies, transitively `(row - k, <= col + k)`), summed from per-row
-/// prefix sums. The serial path uses the same cone so `-t1 == -tN` holds.
-pub(crate) fn skip_stats_cone(
-    prefix: &[SkipStats],
-    row: usize,
-    col: usize,
+/// Inclusive all-zero counts for each superblock and its wavefront dependencies.
+/// Both drivers visit the left and above-right cells first. Each cell is written
+/// once and read only after publication, independent of the worker schedule.
+struct SkipCones {
     cols: usize,
-) -> SkipStats {
-    let mut acc = [[[0u32; 2]; 13]; 5];
-    if col > 0 {
-        skip_stats_add(&mut acc, &prefix[row * cols + col - 1]);
-    }
-    for k in 1..=row {
-        let c = (col + k).min(cols - 1);
-        skip_stats_add(&mut acc, &prefix[(row - k) * cols + c]);
-    }
-    acc
+    cells: Vec<std::sync::OnceLock<SkipStats>>,
 }
 
-/// Record SB `(row, col)`'s own all-zero counts into the per-row prefix sums
-/// [`skip_stats_cone`] reads: its slot becomes its left neighbour's slot plus
-/// `own`.
-pub(crate) fn skip_prefix_store(
-    prefix: &mut [SkipStats],
-    row: usize,
-    col: usize,
-    cols: usize,
-    own: &SkipStats,
-) {
-    let i = row * cols + col;
-    let mut acc = if col > 0 {
-        prefix[i - 1]
-    } else {
-        [[[0u32; 2]; 13]; 5]
-    };
-    skip_stats_add(&mut acc, own);
-    prefix[i] = acc;
+impl SkipCones {
+    fn new(rows: usize, cols: usize) -> Self {
+        Self {
+            cols,
+            cells: vec![std::sync::OnceLock::new(); rows * cols],
+        }
+    }
+
+    fn at(&self, row: usize, col: usize) -> &SkipStats {
+        self.cells[row * self.cols + col].get().expect("missing skip dependency")
+    }
+
+    /// Counts before coding this SB. The left cone already includes the cone
+    /// directly above. Add only the extra diagonal in the above-right cone.
+    /// At the right edge the diagonal is empty, even on a one-column tile.
+    fn before(&self, row: usize, col: usize) -> SkipStats {
+        if col == 0 {
+            return if row == 0 {
+                [[[0; 2]; 13]; 5]
+            } else {
+                *self.at(row - 1, 1.min(self.cols - 1))
+            };
+        }
+        let mut counts = *self.at(row, col - 1);
+        if row > 0 && col + 1 < self.cols {
+            let extra = skip_stats_sub(self.at(row - 1, col + 1), self.at(row - 1, col));
+            skip_stats_add(&mut counts, &extra);
+        }
+        counts
+    }
+
+    fn publish(&self, row: usize, col: usize, counts: SkipStats) {
+        self.cells[row * self.cols + col].set(counts).expect("duplicate skip counts");
+    }
 }
 
 /// dav1d default `txpart` (inter `txfm_split`) CDFs, [cat][a + l].

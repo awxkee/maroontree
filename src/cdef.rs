@@ -207,8 +207,8 @@ pub(crate) fn cdef_filter_8x8_i32(
 }
 
 /// [`cdef_filter_block`] for `i32` planes (the AV2 path): interior blocks whose
-/// width is a multiple of 4 run a 4-lane NEON kernel, everything else the
-/// scalar filter. Bit-exact with [`cdef_filter_block`].
+/// width is a multiple of 4 can use NEON or AVX2. Edge blocks use the scalar
+/// filter. Bit-exact with [`cdef_filter_block`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn cdef_filter_block_i32(
     dst: &mut [i32],
@@ -225,24 +225,50 @@ pub(crate) fn cdef_filter_block_i32(
     damping: i32,
     bd: u8,
 ) {
-    #[cfg(all(target_arch = "aarch64", feature = "neon"))]
+    #[cfg(any(
+        all(target_arch = "aarch64", feature = "neon"),
+        all(target_arch = "x86_64", feature = "avx")
+    ))]
     {
         let rows = src.len() / stride;
         if bw.is_multiple_of(4)
             && x >= 2
             && y >= 2
-            && x + bw + 2 <= stride
-            && y + bh + 2 <= rows
+            && y >= dst_y0
+            && x.checked_add(bw)
+                .is_some_and(|end| end <= stride.saturating_sub(2))
+            && y.checked_add(bh)
+                .is_some_and(|end| end <= rows.saturating_sub(2))
             && dst.len() >= (y + bh - dst_y0) * stride
         {
-            // SAFETY: every tap is within 2 samples of a centre that lies inside the
-            // 2-sample in-plane margin checked above.
-            unsafe {
-                cdef_filter_block_i32_neon(
-                    dst, dst_y0, src, stride, x, y, bw, bh, pri, sec, dir, damping, bd,
-                )
-            };
-            return;
+            #[cfg(all(target_arch = "aarch64", feature = "neon"))]
+            {
+                // SAFETY: every tap is within the checked 2-sample margin.
+                return unsafe {
+                    cdef_filter_block_i32_neon(
+                        dst, dst_y0, src, stride, x, y, bw, bh, pri, sec, dir, damping, bd,
+                    )
+                };
+            }
+            #[cfg(all(target_arch = "x86_64", feature = "avx"))]
+            if matches!(bw, 4 | 8)
+                && bh.is_multiple_of(16 / bw)
+                && bd <= 12
+                && std::is_x86_feature_detected!("avx2")
+            {
+                let filter = if bw == 8 {
+                    cdef_filter_block_i32_avx2::<8>
+                } else {
+                    cdef_filter_block_i32_avx2::<4>
+                };
+                // SAFETY: AVX2 is available, the block contains complete groups
+                // of 16 samples, and every tap is within the checked margin.
+                return unsafe {
+                    filter(
+                        dst, dst_y0, src, stride, x, y, bh, pri, sec, dir, damping, bd,
+                    )
+                };
+            }
         }
     }
     cdef_filter_block(
@@ -374,6 +400,123 @@ unsafe fn cdef_filter_block_i32_neon(
                 vst1q_s32(dst_ptr, vbslq_s32(keep, vld1q_s32(dst_ptr), out));
                 j += 4;
             }
+        }
+    }
+}
+
+/// Process 8x2 or 4x4 samples per vector. At 12 bits even the skip sentinel
+/// (0x4000), tap differences and weighted sum (at most 12 * (240 + 64)) fit i16.
+#[cfg(all(target_arch = "x86_64", feature = "avx"))]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn cdef_filter_block_i32_avx2<const W: usize>(
+    dst: &mut [i32],
+    dst_y0: usize,
+    src: &[i32],
+    stride: usize,
+    x: usize,
+    y: usize,
+    bh: usize,
+    pri: i32,
+    sec: i32,
+    dir: usize,
+    damping: i32,
+    bd: u8,
+) {
+    use core::arch::x86_64::*;
+    let pri_taps = CDEF_PRI_TAPS[((pri >> (bd - 8)) & 1) as usize];
+    let clipping = pri != 0 && sec != 0;
+    let offsets =
+        |d: usize| CDEF_DIRECTIONS[d].map(|(dr, dc)| dr as isize * stride as isize + dc as isize);
+    let primary = offsets(dir);
+    let secondary = [offsets((dir + 2) & 7), offsets((dir + 6) & 7)];
+    let shift = |s| _mm_cvtsi32_si128((damping.max(1) - log2_floor(s)).max(0));
+    let (ps, ss) = (shift(pri), shift(sec));
+    let (vp, vs) = (_mm256_set1_epi16(pri as i16), _mm256_set1_epi16(sec as i16));
+    let skip = _mm256_set1_epi16(CDEF_VERY_LARGE as i16);
+    let maxpx = _mm256_set1_epi16((1 << bd) - 1);
+    let zero = _mm256_setzero_si256();
+    let half = (8 / W) * stride;
+    // SAFETY: the caller checked full 16-sample groups, the destination
+    // range and a two-sample source margin for every possible tap offset.
+    unsafe {
+        let load8 = |p: *const i32| {
+            if W == 8 {
+                _mm256_loadu_si256(p.cast())
+            } else {
+                _mm256_set_m128i(
+                    _mm_loadu_si128(p.add(stride).cast()),
+                    _mm_loadu_si128(p.cast()),
+                )
+            }
+        };
+        let store8 = |p: *mut i32, values, keep| {
+            let out = _mm256_blendv_epi8(values, load8(p), keep);
+            if W == 8 {
+                _mm256_storeu_si256(p.cast(), out);
+            } else {
+                _mm_storeu_si128(p.cast(), _mm256_castsi256_si128(out));
+                _mm_storeu_si128(p.add(stride).cast(), _mm256_extracti128_si256::<1>(out));
+            }
+        };
+        for i in (0..bh).step_by(16 / W) {
+            let src_ptr = src.as_ptr().add((y + i) * stride + x);
+            let load = |off| {
+                let p = src_ptr.offset(off);
+                _mm256_packs_epi32(load8(p), load8(p.add(half)))
+            };
+            let c = load(0);
+            let (mut min, mut max) = (c, c);
+            let mut sum = zero;
+            let mut accumulate = |offset: isize, weight: i32, strength, shift| {
+                let mut tap = |off| {
+                    let p = load(off);
+                    // A skipped tap contributes zero and cannot widen the clamp.
+                    let p = _mm256_blendv_epi8(p, c, _mm256_cmpeq_epi16(p, skip));
+                    if clipping {
+                        min = _mm256_min_epi16(min, p);
+                        max = _mm256_max_epi16(max, p);
+                    }
+                    let d = _mm256_sub_epi16(p, c);
+                    let a = _mm256_abs_epi16(d);
+                    let limit = _mm256_subs_epu16(strength, _mm256_srl_epi16(a, shift));
+                    _mm256_sign_epi16(_mm256_min_epu16(a, limit), d)
+                };
+                let pair = _mm256_add_epi16(tap(offset), tap(-offset));
+                sum = _mm256_add_epi16(
+                    sum,
+                    _mm256_mullo_epi16(pair, _mm256_set1_epi16(weight as i16)),
+                );
+            };
+            for k in 0..2 {
+                if pri != 0 {
+                    accumulate(primary[k], pri_taps[k], vp, ps);
+                }
+                if sec != 0 {
+                    for direction in secondary {
+                        accumulate(direction[k], CDEF_SEC_TAPS[k], vs, ss);
+                    }
+                }
+            }
+            let bias = _mm256_add_epi16(_mm256_set1_epi16(8), _mm256_srai_epi16::<15>(sum));
+            let mut out = _mm256_add_epi16(c, _mm256_srai_epi16::<4>(_mm256_add_epi16(sum, bias)));
+            if clipping {
+                out = _mm256_min_epi16(_mm256_max_epi16(out, min), max);
+            }
+            out = _mm256_min_epi16(_mm256_max_epi16(out, zero), maxpx);
+            // Undo the lane-local pack and preserve skipped destinations at full width.
+            let keep = _mm256_cmpeq_epi16(c, skip);
+            let p = dst.as_mut_ptr().add((y + i - dst_y0) * stride + x);
+            store8(
+                p,
+                _mm256_unpacklo_epi16(out, zero),
+                _mm256_unpacklo_epi16(keep, keep),
+            );
+            store8(
+                p.add(half),
+                _mm256_unpackhi_epi16(out, zero),
+                _mm256_unpackhi_epi16(keep, keep),
+            );
         }
     }
 }
@@ -1112,7 +1255,7 @@ pub(crate) fn cdef_dist_from_sums(
 mod tests {
     use super::*;
 
-    /// The i32 NEON kernel matches the scalar filter on random planes with
+    /// The selected i32 SIMD kernel matches the scalar filter on random planes with
     /// skip-marked taps, every direction, strength mix and bit depth.
     #[test]
     fn cdef_filter_block_i32_matches_scalar() {
@@ -1136,10 +1279,15 @@ mod tests {
                 let damping = 3 + xorshift(&mut seed, 4) as i32 + (bd as i32 - 8);
                 let (bw, bh) = [(8, 8), (4, 8), (4, 4)][trial % 3];
                 let (x, y) = (2 + xorshift(&mut seed, (w - bw - 3) as u64) as usize, 4);
-                let mut a = vec![7i32; w * h];
+                let dst_y0 = trial % (y + 1);
+                let mut a = vec![i32::MIN; w * (y + bh - dst_y0)];
                 let mut b = a.clone();
-                cdef_filter_block(&mut a, 0, &src, w, x, y, bw, bh, pri, sec, dir, damping, bd);
-                cdef_filter_block_i32(&mut b, 0, &src, w, x, y, bw, bh, pri, sec, dir, damping, bd);
+                cdef_filter_block(
+                    &mut a, dst_y0, &src, w, x, y, bw, bh, pri, sec, dir, damping, bd,
+                );
+                cdef_filter_block_i32(
+                    &mut b, dst_y0, &src, w, x, y, bw, bh, pri, sec, dir, damping, bd,
+                );
                 assert_eq!(
                     a, b,
                     "bd {bd} pri {pri} sec {sec} dir {dir} damping {damping}"

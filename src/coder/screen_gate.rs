@@ -29,14 +29,82 @@
 
 // Frame-level screen-content gate (IntraBC coverage / few-colour verdicts).
 
+/// Sharp contours on smooth fields can contain too many antialiased shades
+/// for the palette test. Look for both features within the same 16x16 block
+/// so a photo with a flat sky and a textured foreground rarely qualifies.
+fn has_sparse_edges(luma: &[u16], stride: usize, h: usize, bd: u8) -> bool {
+    let (cols, rows) = (stride / 16, h / 16);
+    let total = cols * rows;
+    if total < 16 {
+        return false;
+    }
+    // 16 * sum(x^2) - sum(x)^2 = 16^2 * variance. Use standard deviation
+    // thresholds of 2 (smooth) and 20 (edge), both in 8-bit sample units.
+    let scale = 256i64 << (2 * (bd - 8));
+    let mut mixed = 0;
+    for row in 0..rows {
+        for col in 0..cols {
+            let cells = block_moment_grid_16x16(luma, stride, col * 16, row * 16);
+            let mut flat = 0;
+            let mut edge = false;
+            for (sum, sq) in cells {
+                let var = 16 * sq - sum * sum;
+                flat += usize::from(var <= 4 * scale);
+                edge |= var >= 400 * scale;
+            }
+            if flat >= 4 && edge {
+                mixed += 1;
+                if mixed * 8 >= total {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Frame-level screen-content verdicts from `screen_frame_gate`.
-#[derive(Default, Clone, Copy, Debug)]
+#[derive(Default)]
 struct ScreenGate {
-    /// IntraBC is expected to save more than the loop filters it costs.
-    ibc_pays: bool,
+    /// Keep the index only if IntraBC pays for losing the loop filters.
+    ibc_index: Option<LossyIbcIndex>,
     /// Enough few-colour (palette-exact) 16x16 blocks for the text palette
     /// tools (map Viterbi, colour-cache pricing) to be worth their time.
     few_colour: bool,
+}
+
+/// Count distinct luma values on a high-contrast block up to the caller's
+/// limit. The screen gate needs neither the frequencies nor the sorted list.
+/// Over-limit and low-contrast blocks both fail every test at this limit.
+fn screen_color_count(
+    src: &[u16],
+    stride: usize,
+    px: usize,
+    py: usize,
+    dim: usize,
+    bd: u8,
+    limit: u32,
+) -> Option<u32> {
+    debug_assert!(dim > 0);
+    let mut seen = [0u64; 64];
+    let mut count = 0;
+    let (mut lo, mut hi) = (u16::MAX, 0u16);
+    for y in py..py + dim {
+        for &v in &src[y * stride + px..][..dim] {
+            let word = &mut seen[usize::from(v >> 6)];
+            let bit = 1u64 << (v & 63);
+            if *word & bit == 0 {
+                count += 1;
+                if count > limit {
+                    return None;
+                }
+                *word |= bit;
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+        }
+    }
+    (hi - lo >= 64 << (bd - 8)).then_some(count)
 }
 
 /// Decide the two frame-level screen-content bits with a rate model instead
@@ -54,7 +122,7 @@ struct ScreenGate {
 /// the DV overhead term. Exact copies come from the IntraBC hash index
 /// (`LossyIbcIndex`, every 8x8 window), built only when the cheap few-colour
 /// pre-screen says the frame could be screen content at all, so photos pay
-/// one histogram pass and nothing else.
+/// only the preliminary colour and window-hash pass.
 ///
 /// `few_colour` is libaom's screen-content test in our palette's terms: the
 /// share of 16x16 blocks that are palette-exact (2..=8 luma values with a
@@ -80,7 +148,6 @@ fn screen_frame_gate(
     // Stage 1: per 16x16 block, is it palette-exact (few colours), and how
     // many colours does it hold at all (lenient pre-screen for stage 2).
     let (n16x, n16y) = (w8 / 16, h8 / 16);
-    let span_min = 64u32 << (bd - 8);
     // Per 16-row band: palette-exact / lenient 16x16 flags plus the window
     // hash of every non-flat aligned 8x8 (a cheap aligned-duplicate count
     // completes the pre-screen for UI/text frames whose antialiased 16x16
@@ -90,16 +157,9 @@ fn screen_frame_gate(
         let mut lenient = 0u32;
         let mut hashes = Vec::with_capacity(n16x * 4);
         for col in 0..n16x {
-            let mut is_few = false;
-            if let Some(hist) = block_color_histogram(luma, w8, col * 16, row * 16, 16, 16) {
-                let values = hist.as_slice().iter().map(|&(v, _)| v);
-                let span = (values.clone().max().unwrap_or(0) - values.min().unwrap_or(0)) as u32;
-                if span >= span_min {
-                    lenient += u32::from(hist.len() <= 16);
-                    is_few = hist.len() <= 8;
-                }
-            }
-            few.push(is_few);
+            let colors = screen_color_count(luma, w8, col * 16, row * 16, 16, bd, 16);
+            lenient += u32::from(colors.is_some());
+            few.push(colors.is_some_and(|n| n <= 8));
             for (ox, oy) in [(0, 0), (8, 0), (0, 8), (8, 8)] {
                 let (x, y) = (col * 16 + ox, row * 16 + oy);
                 let first = luma[y * w8 + x];
@@ -129,7 +189,7 @@ fn screen_frame_gate(
     let lenient_share = lenient16 as f32 / total16;
     if lenient_share < t.ibc_gate_prescreen && dup8 < t.ibc_gate_prescreen {
         return ScreenGate {
-            ibc_pays: false,
+            ibc_index: None,
             few_colour,
         };
     }
@@ -171,7 +231,8 @@ fn screen_frame_gate(
         for (col, &parent_few) in bands[row].0.iter().enumerate() {
             let px = col * 16;
             let subs = [(0usize, 0usize), (8, 0), (0, 8), (8, 8)];
-            let mass: u64 = subs.iter().map(|&(ox, oy)| sad8(px + ox, py + oy)).sum();
+            let energies = subs.map(|(ox, oy)| sad8(px + ox, py + oy));
+            let mass: u64 = energies.iter().sum();
             if mass == 0 {
                 continue;
             }
@@ -234,17 +295,10 @@ fn screen_frame_gate(
                 // per 8x8 not a text fragment either (<= 12 values spanning
                 // >= 64: glyph + background + antialiasing). Smooth gradients
                 // (small range) stay in — that is where blocking shows.
-                for &(ox, oy) in &subs {
-                    let text = block_color_histogram(luma, w8, px + ox, py + oy, 8, 8).is_some_and(
-                        |hist| {
-                            let values = hist.as_slice().iter().map(|&(v, _)| v);
-                            let span = (values.clone().max().unwrap_or(0)
-                                - values.min().unwrap_or(0))
-                                as u32;
-                            hist.len() <= 12 && span >= span_min
-                        },
-                    );
-                    if !text && sad8(px + ox, py + oy) > 0 {
+                for ((ox, oy), energy) in subs.into_iter().zip(energies) {
+                    if energy > 0
+                        && screen_color_count(luma, w8, px + ox, py + oy, 8, bd, 12).is_none()
+                    {
                         photo += 1;
                     }
                 }
@@ -268,7 +322,7 @@ fn screen_frame_gate(
     };
     let ibc_pays = copied >= 4 && gain as f64 > loss;
     ScreenGate {
-        ibc_pays,
+        ibc_index: ibc_pays.then_some(index),
         few_colour,
     }
 }

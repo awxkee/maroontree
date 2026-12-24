@@ -154,7 +154,17 @@ impl<'a> LossyTile<'a> {
                 );
             }
             let src = self.src_blk(0, px, py, w, h);
-            ranked.push((self.k.rd.satd_sad_proxy(src, &pred, w), mode));
+            let cost = self.k.rd.satd_sad_proxy(src, &pred, w);
+            if cost == 0
+                && mode == DC_PRED
+                && self.cfg.speed == Speed::Fast
+                && self.cfg.sparse_edges
+            {
+                let mut exact = FixedList::new(DC_PRED);
+                exact.push(DC_PRED);
+                return exact;
+            }
+            ranked.push((cost, mode));
             if sparse {
                 let (s1, s2, n) = self.k.rd.residual_moments(src, &pred, w);
                 let eac = if n == 0 { 0 } else { s2 - (s1 * s1) / n };
@@ -481,6 +491,7 @@ impl<'a> LossyTile<'a> {
         debug_assert_eq!(N, w * h);
         let ch = if self.cfg.is_420() { self.cfg.h / 2 } else { self.cfg.h };
         let mut top = DirectionalTopK::new();
+        let filter_type = self.chroma_filter_type(px, py);
         for &mode in modes {
             if mode != V_PRED && mode != H_PRED && !self.cfg.speed.chroma_angle_directional()
                 && is_directional_mode(mode) {
@@ -501,11 +512,15 @@ impl<'a> LossyTile<'a> {
                     have_bl,
                     self.cfg.cw,
                     ch,
-                    self.chroma_filter_type(px, py),
+                    filter_type,
                     &mut pred,
                     self.cfg.bd,
                 );
                 cost += self.k.rd.satd_sad_proxy(self.src_blk(plane, cx, cy, w, h), &pred, w);
+                // The second plane can only add cost. Earlier modes win ties.
+                if cost >= top.costs[DIRECTIONAL_RDO_TOP_K - 1] {
+                    break;
+                }
             }
             top.insert(mode, cost);
         }
@@ -697,7 +712,14 @@ impl<'a> LossyTile<'a> {
                 // Real-R-D (trial-encode) levels: the proxy still runs first,
                 // and decides whether its verdict stands or both legs get coded.
                 let trial = sz8 > 1 && self.trial_level_on(sz8) && self.trial_src_gate(px, py, dim);
-                let gate = crate::tuning::get().trial_gate;
+                // At ExtraSlow also reconsider splits. A diagonal can be
+                // cheaper as a single directional predictor across the edge.
+                let refine = self.cfg.speed == Speed::ExtraSlow && self.cfg.refine_edges();
+                let gate = if refine {
+                    0
+                } else {
+                    crate::tuning::get().trial_gate
+                };
                 match sz8 {
                     1 => NodeChoice::Part(self.choose_8(n)),
                     // NONE vs bottom-up SPLIT. Under trial the proxy only
@@ -707,6 +729,13 @@ impl<'a> LossyTile<'a> {
                         if trial {
                             let margin_on = crate::tuning::get().trial_margin > 0.0;
                             if !(self.cfg.allow_intrabc || gate != 0 || margin_on) {
+                                // Split directly for widespread contrast or
+                                // a sharp step at fine quantization.
+                                if (refine && self.dense_contours32(px, py))
+                                    || self.prune_contour_trial(px, py, 32)
+                                {
+                                    return NodeChoice::Part(Part16::Split);
+                                }
                                 return NodeChoice::Trial { skip_none: false };
                             }
                             let v = self.choose_rect32(x8, y8, thr, lhb);
@@ -723,10 +752,38 @@ impl<'a> LossyTile<'a> {
                     // A non-square proxy winner (rects, quads, IntraBC) is
                     // kept as decided unless the rect-vs-split trial takes it.
                     2 => {
-                        let proxy = self.partition_choice_16(x8, y8, thr, lhb);
+                        // The parent still needs a real 16x16 cost. On final
+                        // descent only the verdict matters, so omit the proxy
+                        // if both square verdicts trigger the same trial or
+                        // the size floor leaves NONE as the sole candidate.
+                        let margin_on = crate::tuning::get().trial_margin > 0.0;
+                        // Regular grayscale always splits to 8x8, regardless
+                        // of the minimum size used for colour and large mono.
+                        let only_squares = (!self.cfg.is_mono() || self.cfg.mono_large)
+                            && !self.cfg.screen_frame
+                            && !self.cfg.allow_intrabc
+                            && crate::tuning::fixed_size(self.cfg.speed) == 0
+                            && self.part_budget_16() == 0;
+                        if trial && only_squares && gate == 0 && !margin_on {
+                            return NodeChoice::Trial { skip_none: false };
+                        }
+                        let proxy = if trial && gate == 0 && !margin_on && self.cfg.is_444()
+                            && !self.cfg.allow_intrabc
+                        {
+                            // If either square wins, the same trial follows.
+                            // Only HORZ and VERT need to be ruled out.
+                            self.rd_choice_16_inner(x8, y8, thr, lhb, true).0
+                        } else if only_squares && self.min_size_16() {
+                            Part16::None
+                        } else {
+                            self.partition_choice_16(x8, y8, thr, lhb)
+                        };
                         if trial {
                             if Self::trial_may_overturn(proxy, gate)
-                                && self.trial_margin_ok(self.proxy_margin_16(x8, y8, thr, lhb), px, py, 16)
+                                && (!margin_on
+                                    || self.trial_margin_ok(
+                                        self.proxy_margin_16(x8, y8, thr, lhb), px, py, 16,
+                                    ))
                             {
                                 return NodeChoice::Trial { skip_none: false };
                             }
@@ -768,6 +825,11 @@ impl<'a> LossyTile<'a> {
             if ibc < alt {
                 return Part16::Intrabc;
             }
+        }
+        // The extra 16x16 contour trial on Medium only buys one level
+        // below the normal floor. Leave 4x4 and rectangle searches to Slow.
+        if self.cfg.speed == Speed::Medium && self.cfg.refine_edges() && self.min_size_16() {
+            return Part16::None;
         }
         let want_split = (!self.cfg.is_mono() || self.cfg.mono_alpha) && !self.prefer_8x8_none(x8, y8, tr, bl);
         if want_split {
@@ -868,21 +930,8 @@ impl<'a> LossyTile<'a> {
             // TX_8X8 (4:2:0), RTX_8X16 (4:2:2).
             (2, Part16::Intrabc) => self.code_intrabc_block(x8, y8, 16, thr),
             (2, Part16::None) => self.code_block16(x8, y8, have_tr, have_bl),
-            (2, Part16::Horz) => {
-                if self.cfg.is_420() {
-                    self.code_block16_rect_420(x8, y8, false, thr, lhb);
-                } else if self.cfg.is_422() {
-                    self.code_block16_horz_422(x8, y8, 2, thr, lhb);
-                } else {
-                    self.code_block16_horz_444(x8, y8, 2, thr, lhb);
-                }
-            }
-            (2, Part16::Vert) => {
-                if self.cfg.is_420() {
-                    self.code_block16_rect_420(x8, y8, true, thr, lhb);
-                } else {
-                    self.code_block16_vert_444(x8, y8, 2, thr, lhb);
-                }
+            (2, Part16::Horz | Part16::Vert) => {
+                self.code_rect16(n, part == Part16::Vert, 2);
             }
             (2, Part16::Horz4) => self.code_block16_quad(x8, y8, false, thr, lhb),
             (2, Part16::Vert4) => self.code_block16_quad(x8, y8, true, thr, lhb),
@@ -927,20 +976,11 @@ impl<'a> LossyTile<'a> {
     /// first half is fully in-frame (8-aligned coded frame); its second half
     /// is never coded.
     fn code_edge16(&mut self, n: &Node, horz: bool) {
-        let Node { bl, x8, y8, thr, lhb, .. } = *n;
+        let bl = n.bl;
         let ctx = self.partition_ctx(n);
         self.ent.enc
             .encode_gathered_partition(horz, false, &self.ent.cdfs.part_split[bl - 1][ctx]);
-        if self.cfg.is_420() {
-            let (tr, bl) = self.rect_edge_flags(x8 * 8, y8 * 8, !horz, false, thr, lhb);
-            self.code_block16_rect_leaf_420(x8, y8, !horz, tr, bl);
-        } else if !horz {
-            self.code_block16_vert_444(x8, y8, 1, thr, lhb);
-        } else if self.cfg.is_422() {
-            self.code_block16_horz_422(x8, y8, 1, thr, lhb);
-        } else {
-            self.code_block16_horz_444(x8, y8, 1, thr, lhb);
-        }
+        self.code_rect16(n, !horz, 1);
         // dav1d `al_part_ctx` bl16 h / v.
         self.set_partition_ctx(n, if horz { (0x1c, 0x1e) } else { (0x1e, 0x1c) });
     }
@@ -948,6 +988,12 @@ impl<'a> LossyTile<'a> {
     /// PARTITION_SPLIT of a node above 8x8: the split symbol, then the four
     /// children in z-order.
     fn code_split(&mut self, n: &Node) {
+        self.code_split_while(n, |_, _| true);
+    }
+
+    /// A trial can stop after a completed child if the partial cost already
+    /// loses. The regular traversal always visits all in-frame children.
+    fn code_split_while(&mut self, n: &Node, mut accept: impl FnMut(&Self, usize) -> bool) -> bool {
         let Node { bl, x8, y8, sz8, thr, lhb } = *n;
         let hh = sz8 / 2;
         // content past the horizontal / vertical midpoint of this block?
@@ -979,11 +1025,15 @@ impl<'a> LossyTile<'a> {
             (x8, y8 + hh, true, lhb),
             (x8 + hh, y8 + hh, false, false),
         ];
-        for (cx, cy, cthr, clhb) in children {
+        for (i, (cx, cy, cthr, clhb)) in children.into_iter().enumerate() {
             if cx * 8 < self.cfg.w && cy * 8 < self.cfg.h {
                 self.decode_sb(bl + 1, cx, cy, hh, cthr, clhb, None);
+                if !accept(self, i) {
+                    return false;
+                }
             }
         }
+        true
     }
 }
 

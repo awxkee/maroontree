@@ -89,6 +89,31 @@ pub(crate) fn qm_row(level: u8, chroma: bool, w: usize, h: usize) -> Option<&'st
     Some(&AV1_IQM[level as usize][chroma as usize][off..off + w * h])
 }
 
+/// Distortion weights in coefficient order. Every transform shape shares
+/// the same level/plane row. Expand only the rows used by the encoder.
+#[inline]
+pub(crate) fn trellis_qm_weights(level: u8, chroma: bool, w: usize, h: usize) -> &'static [f32] {
+    use std::sync::OnceLock;
+    static ROWS: [[OnceLock<Box<[f32]>>; 2]; QM_FLAT_LEVEL as usize] =
+        [const { [const { OnceLock::new() }; 2] }; QM_FLAT_LEVEL as usize];
+    if level >= QM_FLAT_LEVEL {
+        return &[1.0; 1024][..w * h];
+    }
+    let row = ROWS[level as usize][chroma as usize].get_or_init(|| {
+        // Level 5 starts full squared weighting. Lower levels use the
+        // linear weight to keep the mid-band quality ladder monotonic.
+        AV1_IQM[level as usize][chroma as usize]
+            .iter()
+            .map(|&v| {
+                let wq = v as f32 / 32.0;
+                if level >= 5 { wq * wq } else { wq }
+            })
+            .collect()
+    });
+    let off = qm_offset(w, h);
+    &row[off..off + w * h]
+}
+
 #[inline]
 pub(crate) fn qm_weight(level: u8, chroma: bool, rc: usize, w: usize, h: usize) -> u8 {
     if level >= QM_FLAT_LEVEL {

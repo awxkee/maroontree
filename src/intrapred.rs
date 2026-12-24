@@ -1384,30 +1384,80 @@ fn intra_predict_nd_ad_impl<T: Copy + Into<i32>>(
             upsample_input,
         } = scratch;
         let edge_len = bw + bh;
-        if have_top {
-            widen_into(
-                above.slice_mut(0, bw),
-                &recon[(oy - 1) * stride + ox..][..bw],
-            );
+        let angle = match mode {
+            V_PRED => 90 + angle_delta * 3,
+            H_PRED => 180 + angle_delta * 3,
+            D45_PRED => 45 + angle_delta * 3,
+            VERT_LEFT_PRED => 67 + angle_delta * 3,
+            D135_PRED => 135 + angle_delta * 3,
+            D113_PRED => 113 + angle_delta * 3,
+            D157_PRED => 157 + angle_delta * 3,
+            D203_PRED => 203 + angle_delta * 3,
+            _ => 0,
+        };
+        let directional = (V_PRED..=VERT_LEFT_PRED).contains(&mode);
+        // Only zone 1 projects beyond the top-right corner, and only zone
+        // 3 projects below the left edge. Neither reads the opposite edge.
+        // Axis-aligned predictors also need just one unextended edge.
+        let top_len = if directional && angle >= 180 {
+            0
+        } else if directional && angle < 90 {
+            edge_len
         } else {
-            let fill = if have_left {
-                recon[oy * stride + ox - 1].into()
+            bw
+        };
+        let left_len = if directional && angle <= 90 {
+            0
+        } else if directional && angle > 180 {
+            edge_len
+        } else {
+            bh
+        };
+        if top_len != 0 {
+            let top = above.slice_mut(0, top_len);
+            if have_top {
+                let extra = if top_len > bw && have_tr {
+                    bw.min(bh).min(fw.saturating_sub(ox + bw))
+                } else {
+                    0
+                };
+                let n = bw + extra;
+                widen_into(&mut top[..n], &recon[(oy - 1) * stride + ox..][..n]);
+                if top_len > n {
+                    let last = top[n - 1];
+                    top[n..].fill(last);
+                }
             } else {
-                base - 1
-            };
-            above.slice_mut(0, edge_len).fill(fill);
-        }
-        if have_left {
-            for j in 0..bh {
-                left_edge.set(j as i32, recon[(oy + j) * stride + ox - 1].into());
+                top.fill(if have_left {
+                    recon[oy * stride + ox - 1].into()
+                } else {
+                    base - 1
+                });
             }
-        } else {
-            let fill = if have_top {
-                recon[(oy - 1) * stride + ox].into()
+        }
+        if left_len != 0 {
+            let left = left_edge.slice_mut(0, left_len);
+            if have_left {
+                let extra = if left_len > bh && have_bl {
+                    bw.min(bh).min(fh.saturating_sub(oy + bh))
+                } else {
+                    0
+                };
+                let n = bh + extra;
+                for (j, sample) in left[..n].iter_mut().enumerate() {
+                    *sample = recon[(oy + j) * stride + ox - 1].into();
+                }
+                if left_len > n {
+                    let last = left[n - 1];
+                    left[n..].fill(last);
+                }
             } else {
-                base + 1
-            };
-            left_edge.slice_mut(0, edge_len).fill(fill);
+                left.fill(if have_top {
+                    recon[(oy - 1) * stride + ox].into()
+                } else {
+                    base + 1
+                });
+            }
         }
         let corner = if have_left {
             if have_top {
@@ -1422,106 +1472,33 @@ fn intra_predict_nd_ad_impl<T: Copy + Into<i32>>(
         };
         above.set(-1, corner);
         left_edge.set(-1, corner);
-        if have_top {
-            let px_have = if have_tr {
-                bw.min(bh).min(fw.saturating_sub(ox + bw))
-            } else {
-                0
-            };
-            widen_into(
-                above.slice_mut(bw as i32, px_have),
-                &recon[(oy - 1) * stride + ox + bw..][..px_have],
-            );
-            let fill = above.get((bw + px_have).saturating_sub(1) as i32);
-            above
-                .slice_mut((bw + px_have) as i32, edge_len - (bw + px_have))
-                .fill(fill);
-        }
-        if have_left {
-            let px_have = if have_bl {
-                // Mirror of the top-right rule: min(w, h) real bottom-left pixels
-                // (wrong for wide rects' zone-3: 8x4/16x8 D203).
-                bw.min(bh).min(fh.saturating_sub(oy + bh))
-            } else {
-                0
-            };
-            for i in 0..px_have {
-                left_edge.set(
-                    (bh + i) as i32,
-                    recon[(oy + bh + i) * stride + ox - 1].into(),
-                );
-            }
-            let fill = left_edge.get((bh + px_have).saturating_sub(1) as i32);
-            left_edge
-                .slice_mut((bh + px_have) as i32, edge_len - (bh + px_have))
-                .fill(fill);
-        }
-
-        let angle = match mode {
-            V_PRED => 90 + angle_delta * 3,
-            H_PRED => 180 + angle_delta * 3,
-            D45_PRED => 45 + angle_delta * 3,
-            VERT_LEFT_PRED => 67 + angle_delta * 3,
-            D135_PRED => 135 + angle_delta * 3,
-            D113_PRED => 113 + angle_delta * 3,
-            D157_PRED => 157 + angle_delta * 3,
-            D203_PRED => 203 + angle_delta * 3,
-            _ => 0,
-        };
-        let directional = (V_PRED..=VERT_LEFT_PRED).contains(&mode);
         let mut upsample_above = false;
         let mut upsample_left = false;
-        if directional && angle != 90 && angle != 180 {
-            // Edge preparation above always materializes both references, filling a
-            // missing side from the available side (or the bit-depth midpoint).
-            // AV1 filters/upsamples those synthesized references too. Gating this
-            // on physical neighbor availability leaves the edge unprocessed while
-            // the projector still uses upsampled coordinates, which desynchronizes
-            // zone-2 prediction at tile/frame boundaries.
-            if enable_edge_filter {
-                if angle > 90 && angle < 180 && edge_len >= 24 {
-                    filter_intra_corner(above, left_edge);
-                }
+        // A missing physical neighbor is synthesized above. The
+        // projected reference still needs filtering and upsampling.
+        if enable_edge_filter && directional && angle != 90 && angle != 180 {
+            if angle > 90 && angle < 180 && edge_len >= 24 {
+                filter_intra_corner(above, left_edge);
+            }
+            if top_len != 0 {
                 let strength = intra_edge_filter_strength(bw, bh, filter_type, angle - 90);
-                filter_intra_edge(
-                    dispatch,
-                    above,
-                    bw + 1 + if angle < 90 { bh } else { 0 },
-                    strength,
-                    filter_source,
-                );
+                filter_intra_edge(dispatch, above, top_len + 1, strength, filter_source);
+                upsample_above = use_intra_edge_upsample(bw, bh, filter_type, angle - 90);
+                if upsample_above {
+                    upsample_intra_edge(above, top_len, bd, upsample_input);
+                }
+            }
+            if left_len != 0 {
                 let strength = intra_edge_filter_strength(bh, bw, filter_type, angle - 180);
-                filter_intra_edge(
-                    dispatch,
-                    left_edge,
-                    bh + 1 + if angle > 180 { bw } else { 0 },
-                    strength,
-                    filter_source,
-                );
-            }
-            upsample_above =
-                enable_edge_filter && use_intra_edge_upsample(bw, bh, filter_type, angle - 90);
-            upsample_left =
-                enable_edge_filter && use_intra_edge_upsample(bh, bw, filter_type, angle - 180);
-            if upsample_above {
-                upsample_intra_edge(
-                    above,
-                    bw + if angle < 90 { bh } else { 0 },
-                    bd,
-                    upsample_input,
-                );
-            }
-            if upsample_left {
-                upsample_intra_edge(
-                    left_edge,
-                    bh + if angle > 180 { bw } else { 0 },
-                    bd,
-                    upsample_input,
-                );
+                filter_intra_edge(dispatch, left_edge, left_len + 1, strength, filter_source);
+                upsample_left = use_intra_edge_upsample(bh, bw, filter_type, angle - 180);
+                if upsample_left {
+                    upsample_intra_edge(left_edge, left_len, bd, upsample_input);
+                }
             }
         }
-        let top = &above.from(0)[..edge_len];
-        let left = &left_edge.from(0)[..edge_len];
+        let top = &above.from(0)[..top_len];
+        let left = &left_edge.from(0)[..left_len];
 
         match mode {
             _ if directional && angle == 90 => {
@@ -1812,6 +1789,51 @@ fn dc_pred_u16_scalar(
 #[cfg(test)]
 mod intra_edge_tests {
     use super::*;
+
+    #[test]
+    fn projections_ignore_unused_scratch_edges() {
+        let mut seed = 27;
+        let recon: Vec<i32> = (0..64 * 64).map(|_| lcg(&mut seed)).collect();
+        for (w, h) in [(4, 4), (8, 16), (16, 8), (32, 32)] {
+            for (x, y) in [(0, 0), (0, 8), (8, 0), (8, 8), (64 - w, 64 - h)] {
+                for mode in V_PRED..=PAETH_PRED {
+                    let radius = if mode <= VERT_LEFT_PRED { 3 } else { 0 };
+                    for delta in -radius..=radius {
+                        for filter in [false, true] {
+                            let predict = |poison| {
+                                DIRECTIONAL_SCRATCH.with_borrow_mut(|s| {
+                                    s.above.samples.fill(poison);
+                                    s.left_edge.samples.fill(poison);
+                                });
+                                let mut out = vec![0; w * h];
+                                intra_predict_nd_ad_impl(
+                                    &IntraPredDispatch::scalar(),
+                                    mode,
+                                    delta,
+                                    &recon,
+                                    64,
+                                    x,
+                                    y,
+                                    w,
+                                    h,
+                                    x + w < 64,
+                                    y + h < 64,
+                                    64,
+                                    64,
+                                    filter,
+                                    true,
+                                    &mut out,
+                                    10,
+                                );
+                                out
+                            };
+                            assert_eq!(predict(0), predict(1023), "{w}x{h} {x},{y} {mode} {delta}");
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     /// Pseudo-random edge/reference generator shared by the kernel tests.
     fn lcg(state: &mut u32) -> i32 {

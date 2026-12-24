@@ -46,7 +46,8 @@ pub(super) fn project_chroma_rdoq(
     lev
 }
 
-/// [`project_chroma_rdoq`] into a reused level buffer.
+/// [`project_chroma_rdoq`] into a reused level buffer. Returns the highest
+/// EOB index priced by RDOQ, or zero when there was no area-dependent cost.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn project_chroma_rdoq_into(
     basis: &Basis,
@@ -57,13 +58,14 @@ pub(super) fn project_chroma_rdoq_into(
     plane_offset: usize,
     lambda: f32,
     lev: &mut Vec<f32>,
-) {
+) -> usize {
     if lambda > 0.0 {
         basis.project_scan_rdoq_into(resid, scan, lev, |prm, l| {
             coder::rdoq_chroma(prm, l, qc, scan, area, plane_offset, lambda)
-        });
+        })
     } else {
         basis.project_scan_into(resid, 0.0, scan, lev);
+        0
     }
 }
 
@@ -180,10 +182,26 @@ pub(super) fn mhccp_decide_leaf(
     block: &ChromaLeafGeometry,
     rd: &ChromaLeafRd,
 ) -> Option<cfl::CflChoice> {
-    // Snapshot the current SB's coded-mi mask (see `RangeEncoder::sb_coded`) so
-    // MHCCP's top-right / bottom-left reference extents follow the true coding
-    // order rather than a raster assumption.
-    let coded_mask = enc.sb_coded;
+    mhccp_decide_leaf_with_samples(enc, decide_mode, planes, block, rd, None)
+}
+
+/// SDP already has both row-major source blocks and the same bounded DC
+/// predictions for the other modes. Share them without changing the sequence
+/// of MHCCP decisions recorded and consumed by capture/replay.
+pub(super) struct ChromaLeafSamples<'a> {
+    pub(super) source: [&'a [f32]; 2],
+    pub(super) dc: [f32; 2],
+    pub(super) scratch: &'a mut cfl::MhccpScratch,
+}
+
+pub(super) fn mhccp_decide_leaf_with_samples(
+    enc: &mut RangeEncoder,
+    decide_mode: &mut crate::av2::replay::DecideMode<'_>,
+    planes: &ChromaLeafPlanes,
+    block: &ChromaLeafGeometry,
+    rd: &ChromaLeafRd,
+    samples: Option<ChromaLeafSamples<'_>>,
+) -> Option<cfl::CflChoice> {
     let &ChromaLeafPlanes {
         reconstructed_luma: recy,
         reconstructed_u: recu,
@@ -229,25 +247,17 @@ pub(super) fn mhccp_decide_leaf(
         c
     } else {
         let c = {
-            let mut suf = vec![0f32; cw * ch];
-            let mut svf = vec![0f32; cw * ch];
-
-            let up_rows = up[cy * pcw + cx..].chunks(pcw);
-            let vp_rows = vp[cy * pcw + cx..].chunks(pcw);
-
-            for ((suf_row, svf_row), (up_row, vp_row)) in suf
-                .chunks_exact_mut(cw)
-                .zip(svf.chunks_exact_mut(cw))
-                .zip(up_rows.zip(vp_rows))
-                .take(ch)
-            {
-                suf_row.copy_from_slice(&up_row[..cw]);
-                svf_row.copy_from_slice(&vp_row[..cw]);
-            }
-
-            let dc_u = dc_pred_rect_bounded(
-                recu,
-                &BoundedIntraRect {
+            let owned;
+            let mut owned_scratch;
+            let ChromaLeafSamples {
+                source: [suf, svf],
+                dc: [dc_u, dc_v],
+                scratch,
+            } = if let Some(samples) = samples {
+                samples
+            } else {
+                owned = [up, vp].map(|plane| helpers::copy_rect(plane, pcw, cy, cx, cw, ch));
+                let rect = BoundedIntraRect {
                     stride: pcw,
                     y: cy,
                     x: cx,
@@ -255,54 +265,47 @@ pub(super) fn mhccp_decide_leaf(
                     height: ch,
                     frame_width: bounds.chroma_width,
                     frame_height: bounds.chroma_height,
-                },
-                neutral,
-                bd,
-            );
-            let dc_v = dc_pred_rect_bounded(
-                recv,
-                &BoundedIntraRect {
-                    stride: pcw,
-                    y: cy,
-                    x: cx,
+                };
+                owned_scratch = cfl::MhccpScratch::default();
+                ChromaLeafSamples {
+                    source: [&owned[0], &owned[1]],
+                    dc: [recu, recv].map(|plane| dc_pred_rect_bounded(plane, &rect, neutral, bd)),
+                    scratch: &mut owned_scratch,
+                }
+            };
+            cfl::mhccp_eval_leaf_with_scratch(
+                &cfl::MhccpLeafInput {
+                    reconstructed_luma: recy,
+                    luma_stride: pw,
+                    reconstructed_u: recu,
+                    reconstructed_v: recv,
+                    chroma_stride: pcw,
+                    bounds,
+                    luma_y: ly,
+                    luma_x: lx,
+                    chroma_y: cy,
+                    chroma_x: cx,
                     width: cw,
                     height: ch,
-                    frame_width: bounds.chroma_width,
-                    frame_height: bounds.chroma_height,
+                    subsample_x: ssx,
+                    subsample_y: ssy,
+                    have_top,
+                    have_left,
+                    source_u: suf,
+                    source_v: svf,
+                    dc_u,
+                    dc_v,
+                    rd: cfl::ChromaRdSpec {
+                        basis,
+                        qstep,
+                        lambda,
+                        bit_depth: bd,
+                    },
+                    scan,
+                    coded_mask: &enc.sb_coded,
                 },
-                neutral,
-                bd,
-            );
-            cfl::mhccp_eval_leaf(&cfl::MhccpLeafInput {
-                reconstructed_luma: recy,
-                luma_stride: pw,
-                reconstructed_u: recu,
-                reconstructed_v: recv,
-                chroma_stride: pcw,
-                bounds,
-                luma_y: ly,
-                luma_x: lx,
-                chroma_y: cy,
-                chroma_x: cx,
-                width: cw,
-                height: ch,
-                subsample_x: ssx,
-                subsample_y: ssy,
-                have_top,
-                have_left,
-                source_u: &suf,
-                source_v: &svf,
-                dc_u,
-                dc_v,
-                rd: cfl::ChromaRdSpec {
-                    basis,
-                    qstep,
-                    lambda,
-                    bit_depth: bd,
-                },
-                scan,
-                coded_mask: &coded_mask,
-            })
+                scratch,
+            )
         };
         decide_mode.capture_mhccp(&c);
         c
