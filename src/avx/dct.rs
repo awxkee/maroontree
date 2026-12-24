@@ -61,26 +61,16 @@ fn store_i32x8(ptr: *mut i32, v: I32x8) {
 
 #[inline]
 #[target_feature(enable = "avx2")]
-fn sar_epi64_16(v: __m256i) -> __m256i {
-    let sign = _mm256_cmpgt_epi64(_mm256_setzero_si256(), v);
-    _mm256_or_si256(_mm256_srli_epi64::<16>(v), _mm256_slli_epi64::<48>(sign))
-}
-
-#[inline]
-#[target_feature(enable = "avx2")]
-fn mul_q16_epi32(v: __m256i, c: __m256i) -> __m256i {
-    // Rounding, matching scalar `mul_q16` and NEON `vrshrn_n_s64` (2026-07-27
-    // forward-transform truncation fix). Without the +32768 every butterfly
-    // truncated toward -inf and the bias accumulated across stages.
+fn mul_q16_epi32(v: __m256i, coeff: i32) -> __m256i {
+    // VPMULDQ takes the low dword of each pair. Reuse one broadcast for
+    // both products, then keep bits 16..47 of each rounded result.
+    let c = splat(coeff);
     let bias = _mm256_set1_epi64x(32768);
-    let even = sar_epi64_16(_mm256_add_epi64(_mm256_mul_epi32(v, c), bias));
-    let odd_v = _mm256_srli_epi64::<32>(v);
-    let odd_c = _mm256_srli_epi64::<32>(c);
-    let odd = _mm256_slli_epi64::<32>(sar_epi64_16(_mm256_add_epi64(
-        _mm256_mul_epi32(odd_v, odd_c),
-        bias,
-    )));
-    _mm256_blend_epi32::<0b1010_1010>(even, odd)
+    let even = _mm256_add_epi64(_mm256_mul_epi32(v, c), bias);
+    let odd = _mm256_add_epi64(_mm256_mul_epi32(_mm256_srli_epi64::<32>(v), c), bias);
+    // A byte shift keeps LLVM from folding the shift into a wider multiply.
+    // Any bits crossing a qword boundary are discarded by the blend.
+    _mm256_blend_epi32::<0xaa>(_mm256_srli_epi64::<16>(even), _mm256_slli_si256::<2>(odd))
 }
 
 #[inline(never)]
@@ -279,7 +269,7 @@ impl I32x8 {
     #[inline]
     #[target_feature(enable = "avx2")]
     fn muls_q16(self, coeff: i32) -> I32x8 {
-        I32x8(mul_q16_epi32(self.0, splat(coeff)))
+        I32x8(mul_q16_epi32(self.0, coeff))
     }
 
     #[inline]
@@ -1348,6 +1338,26 @@ mod avx2_vs_scalar {
         }
         let level = ((magnitude + 32768) >> 16) as i32;
         if product < 0 { -level } else { level }
+    }
+
+    #[test]
+    fn dct_q16_matches_rounded_wide_products() {
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let x = [i32::MIN, i32::MAX, -32768, 32768, -1, 1, 65535, -65535];
+        for whole in [0, 1, 2, 5, 10] {
+            for low in 0..=65535 {
+                let coeff = (whole << 16) | low;
+                let mut out = [0; 8];
+                unsafe {
+                    let product = load_i32x8(x.as_ptr()).muls_q16(coeff);
+                    store_i32x8(out.as_mut_ptr(), product);
+                }
+                let expected = x.map(|v| ((i64::from(v) * i64::from(coeff) + 32768) >> 16) as i32);
+                assert_eq!(out, expected, "Q16 coefficient {coeff}");
+            }
+        }
     }
 
     #[test]

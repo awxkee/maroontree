@@ -114,11 +114,18 @@ pub(crate) fn encode_lossy_tilegroup(
     } else {
         ScreenGate::default()
     };
-    let allow_intrabc = intrabc_allowed && gate.ibc_pays;
-    let screen_frame = screen_content && (gate.ibc_pays || gate.few_colour);
+    let sparse_edges = !mono && sub_x == sub_y && has_sparse_edges(&src[0], w8, h8, bd);
+    let allow_intrabc = intrabc_allowed && gate.ibc_index.is_some();
+    let screen_frame = screen_content && (gate.ibc_index.is_some() || gate.few_colour);
 
     let n = rects.len();
     let nthreads = want.clamp(1, n.max(1));
+    let chroma = Chroma::from_sub(mono, sub_x, sub_y);
+    // The gate indexed the whole frame on the chroma grid. A cropped tile
+    // or an odd-DV search on subsampled chroma needs a different index.
+    let frame_ibc = gate.ibc_index
+        .filter(|_| allow_intrabc && n == 1 && chroma.ibc_index_sub() == (sub_x, sub_y))
+        .map(std::sync::OnceLock::from);
 
     // SB-wavefront: parallelize WITHIN each tile — parallel decision capture
     // (d = 2r+c wavefront) plus a lightweight raster entropy lane,
@@ -130,10 +137,13 @@ pub(crate) fn encode_lossy_tilegroup(
     // per-tile is the only shape that covers them.
     let wf_threads = if want > 1 { want } else { 0 };
 
-    // Recording the symbol trace lets a winning Wiener unit or a per-unit CDEF
-    // grid be signaled by a cheap replay instead of a second full encode of
-    // every tile.
-    let record = !allow_intrabc && (wiener_on || cdef_on) && base_q_idx != 0;
+    // At coarse quantization the strengths needed for sharp contours exceed
+    // the photo search's primary cap of 4. A single frame strength needs no
+    // entropy replay. Wiener still needs the searched, filtered reconstruction.
+    let edge_filter = sparse_edges
+        && !wiener_on
+        && (!cdef_on || (speed.at_least_slow() && base_q_idx >= 96));
+    let record = !allow_intrabc && base_q_idx != 0 && (wiener_on || (cdef_on && !edge_filter));
     let job = TileJob {
         base_q_idx,
         bd,
@@ -141,7 +151,7 @@ pub(crate) fn encode_lossy_tilegroup(
         full_h: h8,
         disp: (disp_w, disp_h),
         cw8,
-        chroma: Chroma::from_sub(mono, sub_x, sub_y),
+        chroma,
         speed,
         k: Kernels {
             dct,
@@ -154,9 +164,11 @@ pub(crate) fn encode_lossy_tilegroup(
         vb,
         record,
         allow_intrabc,
+        frame_ibc: frame_ibc.as_ref(),
         updating_cdf,
         screen_content,
         screen_frame,
+        sparse_edges,
     };
     let mut outs: Vec<TileOut> = if wf_threads > 1 && n < want {
         // Split the budget: `outer` tiles in flight × `inner`-wide wavefront
@@ -175,6 +187,7 @@ pub(crate) fn encode_lossy_tilegroup(
         pool.map_indexed(nthreads, n, |i| encode_one_tile(&job, src, &rects[i], 0))
     };
 
+    drop(frame_ibc);
     let mut payloads: Vec<Vec<u8>> = outs
         .iter_mut()
         .map(|o| std::mem::take(&mut o.payload))
@@ -352,19 +365,20 @@ pub(crate) fn encode_lossy_tilegroup(
         );
     }
 
-    // Frame-level CDEF (R-D searched; may pick per-64x64-unit signaling).
-    let cdef_decision = if !allow_intrabc && cdef_on && base_q_idx != 0 {
+    let cdef_decision = if allow_intrabc || base_q_idx == 0 {
+        None
+    } else if edge_filter {
+        edge_cdef(base_q_idx, w8, chroma)
+    } else if cdef_on {
         frame_cdef(
             &context.cdef,
             &frame_decision_rd(&rd, sub_x, sub_y, mono),
             &mut recon,
             src,
             &skip8,
-            sb8w,
             w8,
             h8,
             cw8,
-            ch8,
             disp_w,
             disp_h,
             sub_x,
@@ -373,6 +387,7 @@ pub(crate) fn encode_lossy_tilegroup(
             base_q_idx,
             bd,
             speed,
+            wiener_on,
             pool,
         )
     } else {

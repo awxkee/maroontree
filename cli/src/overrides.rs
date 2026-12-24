@@ -88,7 +88,7 @@ av1 overrides (maroontree):
   dark-aq               boolean (lossy; requires adaptive-quant)
   screen-content        boolean
   intrabc               boolean
-  cdef                  boolean (lossy; slow and extraslow always enable CDEF)
+  cdef                  boolean (request search, automatic on slow and extraslow, adaptive on sharp artwork)
   wiener                boolean (lossy)
   quantization-matrices boolean (lossy)
   qmatrix-level (qm)    auto|0..15 (lossy; also enables matrices)

@@ -66,7 +66,7 @@ pub(crate) use rd::{
     all_zero_i32_neon, chroma_sse_neon, luma_satd_neon, recon_add_dc_neon, recon_add_pred_neon,
     reconstruct_neon, residual_dc_neon, residual_moments_neon, residual_pred_neon,
     satd_sad_proxy_neon, sse_recon_neon, sse_u16_neon, sum_i32_neon, sum_u16_neon,
-    sum_u16_strided_neon, weighted_sse_neon,
+    sum_u16_strided_neon, weighted_recon_neon, weighted_sse_neon,
 };
 pub(crate) use trellis::{trellis_dist_current_zero_scan_neon, trellis_round_down_scan_neon};
 pub(crate) use wht::fwht_raw_neon;

@@ -744,6 +744,41 @@ mod inverse_dispatch_tests {
     }
 
     #[test]
+    fn square_inverse_dct_sparse_blocks_match_scalar() {
+        let selected = IdctDispatch::selected();
+        let scalar = IdctDispatch::scalar();
+        let quants = [
+            Quant::new(8, 8),
+            Quant::new_with_qm(96, 8, 0),
+            Quant::new_with_qm(96, 10, 7),
+            Quant::new_chroma_with_delta_qm(180, -7, 11, 12, 3),
+        ];
+        macro_rules! check {
+            ($field:ident, $n:literal) => {
+                for q in &quants {
+                    for dc in [0, -1, 1, -137, 137, -32768, 32767, -65535, 65535] {
+                        let mut input = [0; $n];
+                        input[0] = dc;
+                        // The last AC term must also prevent the constant shortcut.
+                        for ac in [0, -11] {
+                            input[$n - 1] = ac;
+                            assert_eq!(
+                                selected.$field(&input, q),
+                                scalar.$field(&input, q),
+                                "{} dc={dc} ac={ac}",
+                                stringify!($field),
+                            );
+                        }
+                    }
+                }
+            };
+        }
+        check!(idct_dequant_8x8, 64);
+        check!(idct_dequant_16x16, 256);
+        check!(idct_dequant_32x32, 1024);
+    }
+
+    #[test]
     fn selected_inverse_dispatch_matches_scalar() {
         let selected = IdctDispatch::selected();
         let scalar = IdctDispatch::scalar();
@@ -1566,6 +1601,30 @@ impl IdctDequant {
         };
         (base * table[rc] as i32 + 16) >> 5
     }
+}
+
+/// A square 8x8, 16x16 or 32x32 DCT with no AC terms reconstructs a constant.
+#[cfg(any(
+    all(target_arch = "aarch64", feature = "neon"),
+    all(target_arch = "x86_64", feature = "avx")
+))]
+#[inline]
+pub(crate) fn constant_idct<const N: usize>(dc: i32, dq: &IdctDequant) -> [i32; N] {
+    // Preserve the dequant shift for 32x32, then round and clip each
+    // dimension separately as in the full inverse transform.
+    let q = dq.step(0);
+    let mag = ((dc.unsigned_abs() as u64 * q as u64) & 0xff_ffff) as i32;
+    let dq_shift = i32::from(N == 1024);
+    let mag = (mag >> dq_shift).min(dq.cf_max + (dc < 0) as i32);
+    let value = if dc < 0 { -mag } else { mag };
+    let row = ((value * 181 + 128) >> 8).clamp(dq.rmin, dq.rmax);
+    let mid = if N == 64 {
+        (row + 1) >> 1
+    } else {
+        (row + 2) >> 2
+    };
+    let col = ((mid.clamp(dq.cmin, dq.cmax) * 181 + 128) >> 8).clamp(dq.cmin, dq.cmax);
+    [(col + 8) >> 4; N]
 }
 
 #[allow(unused)]

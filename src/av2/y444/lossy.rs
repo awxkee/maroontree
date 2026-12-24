@@ -279,7 +279,7 @@ impl Av2Encoder {
             },
         );
         let (skip_cdfs, dc_sign_ctxs) = sb_tu_contexts(&tus, sb_y, sb_x, above, left, qc, tmc, tmr);
-        let cfl_choice = if enc.cfl {
+        let cfl_choice = if enc.cfl && !enc.sdp_luma {
             cfl_decide_64(
                 &Cfl64Input {
                     reconstructed_luma: &*recy,
@@ -312,6 +312,9 @@ impl Av2Encoder {
             enc.cfl_ctx_v = ch.ctx_v;
         }
         encode_luma_block_split(enc, &tus, &skip_cdfs, &dc_sign_ctxs, mode_idx, true, pc);
+        if enc.sdp_luma {
+            return (false, false);
+        }
         let bd = self.bit_depth as i32;
         let (levu, levv) = if let Some(ref ch) = cfl_choice {
             let mut ru = [0f32; 64 * 64];
@@ -793,7 +796,7 @@ impl Av2Encoder {
         let mh444 = match replayed_mh {
             Some(m) => m,
             None => {
-                let m = if enc.mhccp && !enc.in_interior_split {
+                let m = if !enc.sdp_luma && enc.mhccp && !enc.in_interior_split {
                     let dcu = dc_pred(recu, pw, sb_y, sb_x, 32, neutral);
                     let dcv = dc_pred(recv, pw, sb_y, sb_x, 32, neutral);
                     let baseline_j = pixel_sse_rounded_block_const(up, pw, sb_y, sb_x, 32, 32, dcu)
@@ -873,6 +876,9 @@ impl Av2Encoder {
             );
         } else {
             encode_luma_leaf_32x32(enc, &tu, skip2[0], dcs2[0], mode_idx, true, pc);
+        }
+        if enc.sdp_luma {
+            return (false, false);
         }
         let (levu, levv) = if mh_win {
             let ch = mh444.as_ref().unwrap();
@@ -3093,6 +3099,8 @@ impl Av2Encoder {
         fmc: usize,
         cell: aq::AqCell,
         core_has_last: bool,
+        whole_probe: Option<leaf::CachedLumaSb>,
+        allow_whole_dir: bool,
     ) {
         let bases = &self.bases;
         let neutral = self.dc_neutral();
@@ -3126,10 +3134,10 @@ impl Av2Encoder {
         // winner (one push/pop per whole-64 SB, same order in decide & replay
         // since `choose_luma_64x64_partition` is deterministic). A `Whole64`
         // hit lets the emit run from the record; anything else re-searches.
-        let replay_w: Option<Box<replay::Whole64Decision>> =
+        let replay_w: Option<&replay::Whole64Decision> =
             if let replay::DecideMode::Replay(cur) = &mut decide_mode {
                 match cur.next() {
-                    replay::SbDecision::Whole64(d) => Some(d.clone()),
+                    replay::SbDecision::Whole64(d) => Some(d),
                     _ => None,
                 }
             } else {
@@ -3196,6 +3204,8 @@ impl Av2Encoder {
                     0i8,
                     0.0f32,
                 )
+            } else if let Some(probe) = whole_probe {
+                probe.apply(recy, pw, sb_y, sb_x)
             } else {
                 encode_luma_sb(
                     recy,
@@ -3223,11 +3233,7 @@ impl Av2Encoder {
                     },
                     &LumaSbSearch {
                         residual_scale: sb_resid_scale,
-                        allow_directional: self.speed.try_directional()
-                            && sb_x + 64 <= width
-                            && sb_y + 64 <= height
-                            && (width.is_multiple_of(64) || sb_x + 128 <= width)
-                            && (height.is_multiple_of(64) || sb_y + 128 <= height),
+                        allow_directional: allow_whole_dir,
                     },
                 )
             }
@@ -3611,7 +3617,7 @@ impl Av2Encoder {
         // the captured decision so the commit/emit below runs entirely from the
         // record. (3a: search still ran; injecting cached values here proves the
         // record faithfully reproduces the bitstream. 3b will skip the search.)
-        if let Some(w) = replay_w.as_ref() {
+        if let Some(w) = replay_w {
             use crate::av2::replay::{WholeChroma, WholePart};
             best = match w.part {
                 WholePart::Split => Part::Split,
@@ -3810,6 +3816,11 @@ impl Av2Encoder {
         });
         let bd = self.bit_depth as i32;
         let (levu, levv) = outline_444(|| {
+            // SDP signals and reconstructs both planes in its own tree. Keep
+            // the luma partition contexts and decision record below intact.
+            if enc.sdp_luma {
+                return (Vec::new(), Vec::new());
+            }
             if let Some(ref ch) = cfl_choice {
                 // CfL: residual against the per-pixel prediction; reconstruct
                 // with that prediction as the base.
@@ -4036,23 +4047,13 @@ impl Av2Encoder {
         if let crate::av2::replay::DecideMode::Capture(rec) = &mut decide_mode {
             use crate::av2::replay::{SbDecision, Whole64Decision, WholeChroma, WholePart};
             let (part, tus) = match best {
-                Part::Split => (WholePart::Split, tus_s.clone()),
-                Part::Vert4 => (WholePart::Vert4, tus_v.clone()),
-                Part::Horz4 => (WholePart::Horz4, tus_h.clone()),
+                Part::Split => (WholePart::Split, tus_s),
+                Part::Vert4 => (WholePart::Vert4, tus_v),
+                Part::Horz4 => (WholePart::Horz4, tus_h),
             };
             let chroma = match cfl_choice {
                 Some(ref ch) => WholeChroma::Cfl(ch.clone()),
                 None => WholeChroma::Mode(enc.uv_mode),
-            };
-            // Grab the winner's 64×64 recon (already final in recy/recu/recv)
-            // so replay can put_block it instead of reconstructing.
-            let grab = |plane: &[f32]| -> Vec<f32> {
-                let mut b = Vec::with_capacity(64 * 64);
-                for r in 0..64 {
-                    let off = (sb_y + r) * pw + sb_x;
-                    b.extend_from_slice(&plane[off..off + 64]);
-                }
-                b
             };
             rec.push(SbDecision::Whole64(Box::new(Whole64Decision {
                 part,
@@ -4060,9 +4061,7 @@ impl Av2Encoder {
                 mode_idx,
                 angle_delta: adelta,
                 chroma,
-                recon_y: grab(recy),
-                recon_u: grab(recu),
-                recon_v: grab(recv),
+                recon_y: helpers::copy_rect(recy, pw, sb_y, sb_x, 64, 64),
             })));
         }
     }
@@ -4685,6 +4684,11 @@ impl Av2Encoder {
         } else {
             (cell.qs_before, cell.resid_scale_before)
         };
+        let allow_whole_dir = self.speed.try_directional()
+            && full_interior
+            && (width.is_multiple_of(64) || sb_x + 128 <= width)
+            && (height.is_multiple_of(64) || sb_y + 128 <= height);
+        let mut whole_probe = None;
         let luma_partition = if full_interior && self.tune.chroma_split {
             // Replay: reuse the cached partition decision, skipping the ~35%
             // `choose_luma_64x64_partition` search. The probe recon it would have
@@ -4698,7 +4702,7 @@ impl Av2Encoder {
             if let Some(p) = replayed {
                 p
             } else {
-                let p = choose_luma_64x64_partition(
+                let (p, cached) = leaf::choose_luma_64x64_partition_cached(
                     recy,
                     &LumaSource {
                         plane: yp,
@@ -4751,7 +4755,15 @@ impl Av2Encoder {
                         bases: [&bases.chroma420, &bases.luma16x16, &bases.c8x8, &bases.c4x4],
                         full: true,
                     }),
+                    // AQ can change at this SB. The probe also permits directions
+                    // nearer partial edges than the final whole-block search.
+                    self.still_rd()
+                        && !core_has_last
+                        && probe_qstep == cell.qs
+                        && probe_resid_scale.to_bits() == cell.resid_scale.to_bits()
+                        && self.speed.try_directional() == allow_whole_dir,
                 );
+                whole_probe = cached;
                 if let crate::av2::replay::DecideMode::Capture(rec) = &mut decide_mode {
                     rec.push_part(p);
                 }
@@ -4816,6 +4828,8 @@ impl Av2Encoder {
                 fmc,
                 cell,
                 core_has_last,
+                whole_probe,
+                allow_whole_dir,
             );
             if enc.luma_class >= 0 {
                 sdp_midx.fill(enc.luma_class as u8);
@@ -4915,10 +4929,10 @@ impl Av2Encoder {
         // the per-leaf mode/tx search entirely (MHCCP + partition are already
         // cached separately). One `next()` per walk SB keeps the whole-64 cursor
         // aligned (each SB takes exactly one branch, deterministically).
-        let replay_walk: Option<Vec<replay::LeafDecision>> =
+        let replay_walk: Option<&[replay::LeafDecision]> =
             if let replay::DecideMode::Replay(cur) = &mut decide_mode {
                 match cur.next() {
-                    crate::av2::replay::SbDecision::Walk(v) => Some(v.clone()),
+                    crate::av2::replay::SbDecision::Walk(v) => Some(v),
                     // `Fallback` (uncaptured) or an unexpected variant ⇒ re-search.
                     _ => None,
                 }
@@ -5154,7 +5168,7 @@ impl Av2Encoder {
                     vl,
                 ),
                 (8, 8) => {
-                    let walk = if let Some(v) = &replay_walk {
+                    let walk = if let Some(v) = replay_walk {
                         let d = &v[cap_idx];
                         cap_idx += 1;
                         crate::av2::replay::LeafWalk::Replay(d)
@@ -5316,7 +5330,7 @@ impl Av2Encoder {
                     vl,
                 ),
                 (4, 4) => {
-                    let walk = if let Some(v) = &replay_walk {
+                    let walk = if let Some(v) = replay_walk {
                         let d = &v[cap_idx];
                         cap_idx += 1;
                         crate::av2::replay::LeafWalk::Replay(d)
@@ -6189,6 +6203,18 @@ impl Av2Encoder {
                 }
             }
         }
+        // At this point the bitstream is complete. Only the frame CDEF search
+        // and callers retaining a reconstruction need the in-loop filters.
+        // Tiled replay discards its recon even when pass 1 needed it for stitching.
+        let tiled = replay::in_tile_subencode();
+        let search_cdef = cdef_pre.is_none() && self.tune.cdef && tile_ref.is_none() && !tiled;
+        let keep_recon = self
+            .capture_recon
+            .load(std::sync::atomic::Ordering::Relaxed)
+            && !(tiled && cdef_pre.is_some());
+        if !search_cdef && !keep_recon {
+            return enc;
+        }
         // Real deblocking (4:4:4). Leaves recorded at TX granularity across the whole-64
         // (SPLIT/VERT4/HORZ4) and split/walk paths, so luma_tx_cap=(16,16) leaves each
         // recorded rect as one TU. Chroma is full-res and follows the luma tx (ssx=ssy=0).
@@ -6251,7 +6277,7 @@ impl Av2Encoder {
                 self.bit_depth,
                 &crate::av2::cdef_est::cdef_regions(&[(0, 0, width, height)], width, height),
             );
-        } else if self.tune.cdef && tile_ref.is_none() && !replay::in_tile_subencode() {
+        } else if search_cdef {
             enc.cdef_decided = crate::av2::cdef_est::search_per_block(
                 &rec,
                 &[yp, up, vp],
@@ -6267,10 +6293,7 @@ impl Av2Encoder {
             );
         }
         // Video: stash final recon (Y,U,V) for the DPB; skipped for still tiles.
-        if self
-            .capture_recon
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
+        if keep_recon {
             enc.recon = rec;
         }
         enc

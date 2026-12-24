@@ -247,24 +247,7 @@ pub(crate) fn scaled_residual_f32_avx2(
     }
 }
 
-#[inline]
-#[target_feature(enable = "avx2")]
-fn had4_i32_avx2(v: __m128i) -> __m128i {
-    let reverse = _mm_shuffle_epi32::<0x1b>(v);
-    let sum = _mm_add_epi32(v, reverse);
-    let difference = _mm_sub_epi32(v, reverse);
-    let sum_lane1 = _mm_shuffle_epi32::<0x55>(sum);
-    let difference_lane1 = _mm_shuffle_epi32::<0x55>(difference);
-    let out0 = _mm_add_epi32(sum, sum_lane1);
-    let out1 = _mm_add_epi32(difference, difference_lane1);
-    let out2 = _mm_sub_epi32(sum, sum_lane1);
-    let out3 = _mm_sub_epi32(difference, difference_lane1);
-    let lo01 = _mm_unpacklo_epi32(out0, out1);
-    let lo23 = _mm_unpacklo_epi32(out2, out3);
-    _mm_unpacklo_epi64(lo01, lo23)
-}
-
-/// Strided 4x4-Hadamard SATD for integer-valued f32 video planes.
+/// Strided 4x4-Hadamard SATD. Each 128-bit half carries a separate tile.
 #[target_feature(enable = "avx2")]
 pub(crate) fn satd_f32_avx2(
     src: &[f32],
@@ -274,37 +257,93 @@ pub(crate) fn satd_f32_avx2(
     width: usize,
     height: usize,
 ) -> u64 {
-    debug_assert_eq!(width & 3, 0);
-    debug_assert_eq!(height & 3, 0);
-    let mut acc = _mm_setzero_si128();
-    let mut y = 0;
-    while y < height {
-        let mut x = 0;
-        while x < width {
-            let rows: [__m128i; 4] = std::array::from_fn(|row| {
-                let src = unsafe { _mm_loadu_ps(src[(y + row) * src_stride + x..].as_ptr()) };
-                let pred = unsafe { _mm_loadu_ps(pred[(y + row) * pred_stride + x..].as_ptr()) };
-                had4_i32_avx2(_mm_cvtps_epi32(_mm_sub_ps(src, pred)))
+    assert!(width.is_multiple_of(4) && height.is_multiple_of(4));
+    // Fold the last horizontal butterfly into the absolute sum using
+    // |x+y| + |x-y| = 2 * max(|x|, |y|). The factor of two is applied once.
+    let half_sum = |a, b| {
+        let lo = _mm256_unpacklo_epi64(a, b);
+        let hi = _mm256_unpackhi_epi64(a, b);
+        let sum = _mm256_castsi256_ps(_mm256_abs_epi32(_mm256_add_epi32(lo, hi)));
+        let diff = _mm256_castsi256_ps(_mm256_abs_epi32(_mm256_sub_epi32(lo, hi)));
+        _mm256_max_epi32(
+            _mm256_castps_si256(_mm256_shuffle_ps::<0x88>(sum, diff)),
+            _mm256_castps_si256(_mm256_shuffle_ps::<0xdd>(sum, diff)),
+        )
+    };
+    let mut total = _mm256_setzero_si256();
+    for y in (0..height).step_by(4) {
+        let row = |r: usize| {
+            (
+                &src[(y + r) * src_stride..][..width],
+                &pred[(y + r) * pred_stride..][..width],
+            )
+        };
+        let rows = [row(0), row(1), row(2), row(3)];
+        for x in (0..width).step_by(8) {
+            let [a, b, c, d] = rows.map(|(s, p)| {
+                // Keep x86's original nearest-even conversion of the residual.
+                // SAFETY: the checked rows have either four or at least eight pixels left.
+                unsafe {
+                    let s = s.as_ptr().add(x);
+                    let p = p.as_ptr().add(x);
+                    if x + 8 <= width {
+                        _mm256_cvtps_epi32(_mm256_sub_ps(_mm256_loadu_ps(s), _mm256_loadu_ps(p)))
+                    } else {
+                        _mm256_zextsi128_si256(_mm_cvtps_epi32(_mm_sub_ps(
+                            _mm_loadu_ps(s),
+                            _mm_loadu_ps(p),
+                        )))
+                    }
+                }
             });
-            let e = _mm_add_epi32(rows[0], rows[2]);
-            let f = _mm_sub_epi32(rows[0], rows[2]);
-            let g = _mm_add_epi32(rows[1], rows[3]);
-            let h = _mm_sub_epi32(rows[1], rows[3]);
-            for transformed in [
-                _mm_add_epi32(e, g),
-                _mm_add_epi32(f, h),
-                _mm_sub_epi32(f, h),
-                _mm_sub_epi32(e, g),
-            ] {
-                acc = _mm_add_epi32(acc, _mm_abs_epi32(transformed));
-            }
-            x += 4;
+            let e = _mm256_add_epi32(a, c);
+            let f = _mm256_sub_epi32(a, c);
+            let g = _mm256_add_epi32(b, d);
+            let k = _mm256_sub_epi32(b, d);
+            let ac = half_sum(_mm256_add_epi32(e, g), _mm256_sub_epi32(e, g));
+            let bd = half_sum(_mm256_add_epi32(f, k), _mm256_sub_epi32(f, k));
+            let sums = _mm256_add_epi32(ac, bd);
+            total = _mm256_add_epi64(total, sum_pairs_u32(sums));
         }
-        y += 4;
     }
-    let mut lanes = [0i32; 4];
-    unsafe { _mm_storeu_si128(lanes.as_mut_ptr().cast(), acc) };
-    lanes.into_iter().map(|value| value as u64).sum()
+    2 * hsum_i64x4(total) as u64
+}
+
+#[inline]
+#[target_feature(enable = "avx2")]
+fn sum_pairs_u32(v: __m256i) -> __m256i {
+    _mm256_add_epi64(
+        _mm256_and_si256(v, _mm256_set1_epi64x(u32::MAX as i64)),
+        _mm256_srli_epi64::<32>(v),
+    )
+}
+
+#[test]
+fn satd_preserves_rounded_differences_at_high_depth() {
+    use crate::av2::metrics::satd_f32_scalar;
+    if !std::is_x86_feature_detected!("avx2") {
+        return;
+    }
+    for (w, h) in [(4, 4), (8, 16), (12, 8), (16, 8), (32, 32), (64, 64)] {
+        let (ss, ps) = (w + 7, w + 3);
+        let src: Vec<_> = (0..ss * h)
+            .map(|i| ((i * 2399) % 16384) as f32 * 0.25)
+            .collect();
+        let pred: Vec<_> = (0..ps * h)
+            .map(|i| ((i * 2203) % 16384) as f32 * 0.25)
+            .collect();
+        let mut residual = vec![0.; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                residual[y * w + x] = (src[y * ss + x] - pred[y * ps + x]).round_ties_even();
+            }
+        }
+        let reference = satd_f32_scalar(&residual, w, &vec![0.; w * h], w, w, h);
+        assert_eq!(
+            unsafe { satd_f32_avx2(&src, ss, &pred, ps, w, h) },
+            reference
+        );
+    }
 }
 
 #[target_feature(enable = "avx2")]
@@ -429,6 +468,86 @@ pub(crate) fn cfl_sse_i32_avx2(
         out += crate::av2::helpers::sq_diff_f32(s, pred);
     }
     out
+}
+
+/// Compute both CfL signs for both planes at a single positive magnitude.
+/// Each 128-bit half carries four samples for the negative sign followed by
+/// the same four for the positive sign. All samples and Q3 AC fit i16 at 12 bits.
+#[target_feature(enable = "avx2")]
+pub(crate) fn cfl_pair_sse_avx2(
+    u: &[i32],
+    v: &[i32],
+    ac: &[i32],
+    alpha: i32,
+    dc: [i32; 2],
+    maxv: i32,
+) -> [[f32; 2]; 2] {
+    debug_assert!(ac.len().is_multiple_of(8) && u.len() == ac.len() && v.len() == ac.len());
+    debug_assert!((1..=256).contains(&alpha) && maxv <= 4095);
+    let zero = _mm256_setzero_si256();
+    let max = _mm256_set1_epi16(maxv as i16);
+    let base = dc.map(|d| _mm256_set1_epi16(d as i16));
+    let factor = _mm256_set1_epi16((alpha << 4) as i16);
+    let mut sums = [zero; 2];
+    for ((a, su), sv) in ac
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .zip(u.as_chunks::<8>().0)
+        .zip(v.as_chunks::<8>().0)
+    {
+        // SAFETY: each array contains eight i32 samples.
+        let load = |s: &[i32; 8]| unsafe { _mm256_loadu_si256(s.as_ptr().cast()) };
+        let a = load(a);
+        let x = _mm256_packs_epi32(_mm256_sub_epi32(zero, a), a);
+        // PMULHRSW divides by 2^15. Scale alpha by 16 for Q11, then
+        // restore the sign after rounding to send ties away from zero.
+        let magnitude = _mm256_mulhrs_epi16(_mm256_abs_epi16(x), factor);
+        let scaled = _mm256_sign_epi16(magnitude, x);
+        for (plane, src) in [su, sv].into_iter().enumerate() {
+            let s = load(src);
+            let pixels = _mm256_packs_epi32(s, s);
+            let pred = _mm256_add_epi16(base[plane], scaled);
+            let d = _mm256_sub_epi16(pixels, _mm256_max_epi16(zero, _mm256_min_epi16(max, pred)));
+            let sq = _mm256_madd_epi16(d, d);
+            sums[plane] = _mm256_add_epi64(sums[plane], sum_pairs_u32(sq));
+        }
+    }
+    sums.map(|acc| {
+        let pair = _mm_add_epi64(
+            _mm256_castsi256_si128(acc),
+            _mm256_extracti128_si256::<1>(acc),
+        );
+        [
+            _mm_cvtsi128_si64(pair) as f32,
+            _mm_extract_epi64::<1>(pair) as f32,
+        ]
+    })
+}
+
+/// Use parallel sums only for integral errors with an exactly representable
+/// total. The caller retains its ordered scalar reduction for all other inputs.
+#[target_feature(enable = "avx2")]
+pub(crate) fn integral_dist_rounded_avx2(src: &[f32], rec: &[f32]) -> Option<f32> {
+    debug_assert_eq!(src.len(), rec.len());
+    debug_assert!(src.len().is_multiple_of(8));
+    let mut sum = _mm256_setzero_ps();
+    let mut invalid = _mm256_setzero_ps();
+    let sign = _mm256_set1_ps(-0.0);
+    // The float immediately below 0.5 keeps 0.5.next_down() below 1.0
+    // after addition, while an exact half rounds to the next integer.
+    let bias = _mm256_set1_ps(0.5f32.next_down());
+    let trunc = |x| _mm256_round_ps::<{ _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC }>(x);
+    for (a, b) in src.as_chunks::<8>().0.iter().zip(rec.as_chunks::<8>().0) {
+        // SAFETY: each chunk contains eight consecutive elements.
+        let (x, y) = unsafe { (_mm256_loadu_ps(a.as_ptr()), _mm256_loadu_ps(b.as_ptr())) };
+        let signed_bias = _mm256_or_ps(bias, _mm256_and_ps(y, sign));
+        let d = _mm256_sub_ps(x, trunc(_mm256_add_ps(y, signed_bias)));
+        invalid = _mm256_or_ps(invalid, _mm256_cmp_ps::<_CMP_NEQ_UQ>(d, trunc(d)));
+        sum = _mm256_add_ps(sum, _mm256_mul_ps(d, d));
+    }
+    let total = hsum_ps(sum);
+    (total < 16_777_216.0 && _mm256_movemask_ps(invalid) == 0).then_some(total)
 }
 
 #[target_feature(enable = "avx2")]

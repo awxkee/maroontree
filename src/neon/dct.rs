@@ -59,11 +59,7 @@ impl I32x4 {
     #[inline]
     #[target_feature(enable = "neon")]
     fn muls_q16(self, coeff: i32) -> I32x4 {
-        let c = vdup_n_s32(coeff);
-        I32x4(vcombine_s32(
-            vrshrn_n_s64(vmull_s32(vget_low_s32(self.0), c), 16),
-            vrshrn_n_s64(vmull_s32(vget_high_s32(self.0), c), 16),
-        ))
+        I32x4(mul_q16_vec(self.0, coeff))
     }
 
     #[inline]
@@ -104,22 +100,12 @@ impl I32x8 {
         }
     }
 
-    /// Multiply all lanes by a Q0.16 coefficient, returning truncated Q0.16 result.
-    /// Uses 64-bit intermediate to avoid i32 overflow.
-    /// Safe for inputs up to ~15 bits and coefficients up to ~10x (WC32[15]).
     #[inline]
     #[target_feature(enable = "neon")]
     fn muls_q16(self, coeff: i32) -> I32x8 {
-        let c = vdup_n_s32(coeff);
         I32x8 {
-            lo: vcombine_s32(
-                vrshrn_n_s64::<16>(vmull_s32(vget_low_s32(self.lo), c)),
-                vrshrn_n_s64::<16>(vmull_s32(vget_high_s32(self.lo), c)),
-            ),
-            hi: vcombine_s32(
-                vrshrn_n_s64::<16>(vmull_s32(vget_low_s32(self.hi), c)),
-                vrshrn_n_s64::<16>(vmull_s32(vget_high_s32(self.hi), c)),
-            ),
+            lo: mul_q16_vec(self.lo, coeff),
+            hi: mul_q16_vec(self.hi, coeff),
         }
     }
 
@@ -455,14 +441,17 @@ fn load8_i32(ptr: &[i32], stride: usize) -> [I32x8; 8] {
     }
 }
 
-/// Vectorized mul_q16: (data * coeff_vec) >> 16, lane-wise.
+/// Round (x * coeff) / 65536, with ties toward positive infinity.
+/// Split off the integer multiple of x so the remaining fraction fits
+/// in positive Q31. SQRDMULH then gives the same rounded high bits as
+/// the widening product, even for negative x. The fraction cannot
+/// trigger saturation, and MLA wraps just like narrowing to i32.
 #[inline]
 #[target_feature(enable = "neon")]
-fn mul_q16_vec(data: int32x4_t, coeff: int32x4_t) -> int32x4_t {
-    vcombine_s32(
-        vrshrn_n_s64::<16>(vmull_s32(vget_low_s32(data), vget_low_s32(coeff))),
-        vrshrn_n_s64::<16>(vmull_s32(vget_high_s32(data), vget_high_s32(coeff))),
-    )
+fn mul_q16_vec(data: int32x4_t, coeff: i32) -> int32x4_t {
+    let fraction = (coeff & 0xffff) << 15;
+    let rounded = vqrdmulhq_n_s32(data, fraction);
+    vmlaq_n_s32(rounded, data, coeff >> 16)
 }
 
 #[inline(never)]
@@ -1087,7 +1076,6 @@ pub(crate) fn dct8x16_neon_coeffs(input: &[i32; 128]) -> [i32; 128] {
     // Stage 2: horizontal DCT-8 in 4-frequency groups.  Load four contiguous
     // scratch rows, transpose two 4x4 tiles normally, then run an 8-point DCT
     // with one int32x4_t register set.
-    let nrm = vdupq_n_s32(46341);
     let mut out = MaybeUninit::<[i32; 128]>::uninit();
     for y in (0..16usize).step_by(4) {
         let r0 = unsafe { vld1q_s32(tmp.as_ptr().add(y * 8)) };
@@ -1117,7 +1105,7 @@ pub(crate) fn dct8x16_neon_coeffs(input: &[i32; 128]) -> [i32; 128] {
             unsafe {
                 vst1q_s32(
                     (out.as_mut_ptr() as *mut i32).add(fx * 16 + y),
-                    mul_q16_vec(rows[fx].0, nrm),
+                    mul_q16_vec(rows[fx].0, 46341),
                 );
             }
         }
@@ -1144,7 +1132,6 @@ pub(crate) fn dct8x16_neon_quant_t(
     }
     let tmp = unsafe { tmp_u.assume_init() };
 
-    let nrm = vdupq_n_s32(46341);
     let mut cf = MaybeUninit::<[i32; 128]>::uninit();
     let mut tf = MaybeUninit::<[f32; 128]>::uninit();
     for y in (0..16usize).step_by(4) {
@@ -1175,7 +1162,7 @@ pub(crate) fn dct8x16_neon_quant_t(
             store_quant_target_i32x4(
                 cf.as_mut_ptr().cast(),
                 tf.as_mut_ptr().cast(),
-                I32x4(mul_q16_vec(rows[fx].0, nrm)),
+                I32x4(mul_q16_vec(rows[fx].0, 46341)),
                 fx * 16 + y,
                 dc_q,
                 ac_q,
@@ -1327,6 +1314,23 @@ mod neon_vs_scalar {
         }
         let level = ((magnitude + 32768) >> 16) as i32;
         if product < 0 { -level } else { level }
+    }
+
+    #[test]
+    fn dct_q16_matches_rounded_wide_products() {
+        for whole in [0, 1, 2, 5, 10] {
+            for low in 0..=65535 {
+                let coeff = (whole << 16) | low;
+                let x = [i32::MIN, i32::MAX, -32768, 32768];
+                let mut out = [0; 4];
+                unsafe {
+                    let product = super::mul_q16_vec(vld1q_s32(x.as_ptr()), coeff);
+                    vst1q_s32(out.as_mut_ptr(), product);
+                }
+                let expected = x.map(|v| ((i64::from(v) * i64::from(coeff) + 32768) >> 16) as i32);
+                assert_eq!(out, expected, "Q16 coefficient {coeff}");
+            }
+        }
     }
 
     #[test]

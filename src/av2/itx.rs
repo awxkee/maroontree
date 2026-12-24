@@ -645,6 +645,22 @@ fn txfm_passes(
     unsafe { f(tmp, coeff, txtp, tx, bd) }
 }
 
+/// Pixel residual from a dequantized DCT DC coefficient. The DC basis is 64
+/// on both axes, including the reduced TX64 grid. Preserve the rectangular
+/// correction and both intermediate clips in full transform order.
+#[inline]
+pub(crate) fn dct_dc_residual(mut dc: i32, tx: usize, bd: i32) -> i32 {
+    let (_, _, lw, lh) = DIM[tx];
+    let (s0, s1) = TXSH[tx];
+    let lim = 1 << (bd + 7);
+    if (lw + lh) & 1 != 0 {
+        dc = (dc * 181 + 128) >> 8;
+    }
+    let row = (dc.clamp(-lim, lim - 1) * 64 + (1 << (s0 - 1))) >> s0;
+    let col = (row.clamp(-lim, lim - 1) * 64 + (1 << (s1 - 1))) >> s1;
+    col.clamp(-(1 << bd), (1 << bd) - 1)
+}
+
 pub(crate) fn inv_txfm_recon_f32<F: Fn(usize) -> i32>(
     out: &mut [f32],
     coeff: &[i32],
@@ -653,16 +669,28 @@ pub(crate) fn inv_txfm_recon_f32<F: Fn(usize) -> i32>(
     bd: i32,
     pred_fn: F,
 ) {
-    let pmax = (1 << bd) - 1;
-    // All-zero coefficients: every pass rounds 0 to 0, so the reconstruction is
-    // the (clamped) prediction.
-    if coeff.iter().all(|&c| c == 0) {
+    if coeff[1..].iter().fold(0, |mask, &v| mask | v) == 0 && (txtp == 0 || coeff[0] == 0) {
         let (tw, th, _, _) = DIM[tx];
+        let pmax = (1 << bd) - 1;
+        let residual = dct_dc_residual(coeff[0], tx, bd);
         for (i, o) in out[..16 * tw * th].iter_mut().enumerate() {
-            *o = pred_fn(i).clamp(0, pmax) as f32;
+            *o = (pred_fn(i) + residual).clamp(0, pmax) as f32;
         }
         return;
     }
+    inv_txfm_recon_ac_f32(out, coeff, txtp, tx, bd, pred_fn);
+}
+
+/// Full inverse for callers that already checked for an all-zero AC region.
+pub(crate) fn inv_txfm_recon_ac_f32<F: Fn(usize) -> i32>(
+    out: &mut [f32],
+    coeff: &[i32],
+    txtp: usize,
+    tx: usize,
+    bd: i32,
+    pred_fn: F,
+) {
+    let pmax = (1 << bd) - 1;
     let mut tmp = [0i32; 32 * 32];
     let (sw, sh, w, h, s1) = txfm_passes(&mut tmp, coeff, txtp, tx, bd);
     let rnd1 = (1 << s1) >> 1;
@@ -670,19 +698,28 @@ pub(crate) fn inv_txfm_recon_f32<F: Fn(usize) -> i32>(
     // (idct.c col_rng_min/max); required for enc/dec recon match at large qstep.
     let (res_min, res_max) = (-(1 << bd), (1 << bd) - 1);
     let cf = |t: i32| ((t + rnd1) >> s1).clamp(res_min, res_max);
-    let xs = if w > sw { 2 } else { 1 };
+    if w == sw && h == sh {
+        for (i, (o, &v)) in out[..w * h].iter_mut().zip(&tmp).enumerate() {
+            *o = (pred_fn(i) + cf(v)).clamp(0, pmax) as f32;
+        }
+        return;
+    }
+    // TX64 duplicates each residual, but the two pixels can have
+    // different predictors. Keep consecutive writes in the same loop.
     let ys = if h > sh { 2 } else { 1 };
-    for col in 0..sh {
-        let trow = &tmp[col * sw..col * sw + sw];
-        for dy in 0..ys {
-            let base = (col * ys + dy) * w;
-            for (x0, &t) in trow.iter().enumerate() {
+    for (y, row) in out[..w * h].chunks_exact_mut(w).enumerate() {
+        let start = (y / ys) * sw;
+        let trow = &tmp[start..start + sw];
+        if w > sw {
+            for (x, (pair, &t)) in row.as_chunks_mut::<2>().0.iter_mut().zip(trow).enumerate() {
                 let v = cf(t);
-                let x = x0 * xs;
-                for dx in 0..xs {
-                    let i = base + x + dx;
-                    out[i] = (pred_fn(i) + v).clamp(0, pmax) as f32;
-                }
+                let i = y * w + 2 * x;
+                pair[0] = (pred_fn(i) + v).clamp(0, pmax) as f32;
+                pair[1] = (pred_fn(i + 1) + v).clamp(0, pmax) as f32;
+            }
+        } else {
+            for (x, (o, &t)) in row.iter_mut().zip(trow).enumerate() {
+                *o = (pred_fn(y * w + x) + cf(t)).clamp(0, pmax) as f32;
             }
         }
     }
@@ -791,6 +828,9 @@ pub(crate) trait Lane: Copy {
     fn from4(a: [i32; 4]) -> Self;
     fn to4(self) -> [i32; 4];
     fn zero() -> Self;
+    fn transpose4(block: [Self; 4]) -> [Self; 4];
+    fn round_clip(self, shift: i32, lo: i32, hi: i32) -> Self;
+    fn all_zero(block: &[Self]) -> bool;
 }
 
 /// Lane-wise dot product of an `i8` kernel row with `v` (no bounds checks).
@@ -820,63 +860,47 @@ fn g_dct4<V: Lane>(c: &mut [V]) {
     c[3] = a0.sub(b0);
 }
 
-/// Size-8 lane DCT (recursive even/odd combine — small enough that flattening
-/// gives no measurable gain).
-#[allow(dead_code)]
-fn g_dct_combine<V: Lane>(c: &mut [V], mat: &[i8], n: usize) {
-    debug_assert!(c.len() == 2 * n && n <= 8);
-    let mut even = [V::zero(); 8];
-    let mut odd = [V::zero(); 8];
-    for (e, &x) in even[..n].iter_mut().zip(c.iter().step_by(2)) {
-        *e = x;
-    }
-    for (o, &x) in odd[..n].iter_mut().zip(c.iter().skip(1).step_by(2)) {
-        *o = x;
-    }
-    g_dct4(&mut even[..n]);
-    let (front, back) = c.split_at_mut(n);
-    for (((f, bk), &e), row) in front
-        .iter_mut()
-        .zip(back.iter_mut().rev())
-        .zip(&even[..n])
-        .zip(mat.chunks_exact(n))
-    {
-        let b = g_dot(row, &odd[..n]);
-        *f = e.add(b);
-        *bk = e.sub(b);
-    }
-}
+/// Four-point DCT on even frequencies, then the odd projection.
 #[allow(dead_code)]
 fn g_dct8<V: Lane>(c: &mut [V]) {
-    g_dct_combine(c, &DCT8_KERNEL, 4);
+    let c = c.first_chunk_mut::<8>().expect("dct8 needs len 8");
+    let mut even = [c[0], c[2], c[4], c[6]];
+    let odd = [c[1], c[3], c[5], c[7]];
+    g_dct4(&mut even);
+    for (i, row) in DCT8_KERNEL.as_chunks::<4>().0.iter().enumerate() {
+        let b = g_dot(row, &odd);
+        c[i] = even[i].add(b);
+        c[7 - i] = even[i].sub(b);
+    }
+}
+
+/// Accumulate across outputs so each coefficient feeds independent MLA
+/// chains and all weights for a given coefficient are contiguous.
+#[allow(dead_code)]
+#[inline]
+fn odd_projection<V: Lane, const N: usize, const WIDTH: usize>(
+    s: &[V; WIDTH],
+    kernel: &[i8],
+    active: usize,
+) -> [V; N] {
+    let step = WIDTH / (2 * N);
+    let mut sums = [V::zero(); N];
+    for j in (step..active.min(WIDTH)).step_by(step * 2) {
+        let weights = &kernel[j * WIDTH..][..N];
+        for (a, &k) in sums.iter_mut().zip(weights) {
+            *a = a.mul_add_n(s[j], k as i32);
+        }
+    }
+    sums
 }
 
 /// Flat size-16 lane DCT — lane translation of the scalar [`inv_dct16`].
 #[allow(dead_code)]
 fn g_dct16<V: Lane>(c: &mut [V]) {
-    let mut s = [V::zero(); 16];
-    s.copy_from_slice(&c[..16]);
+    let s = c.first_chunk::<16>().expect("dct16 needs len 16");
     let k = |j: usize, m: usize| DCT16_DENSE_KERNEL[j * 16 + m] as i32;
-    let mut b = [V::zero(); 8];
-    for (m, bm) in b.iter_mut().enumerate() {
-        let mut acc = V::zero();
-        let mut j = 1;
-        while j < 16 {
-            acc = acc.mul_add_n(s[j], k(j, m));
-            j += 2;
-        }
-        *bm = acc;
-    }
-    let mut d = [V::zero(); 4];
-    for (m, dm) in d.iter_mut().enumerate() {
-        let mut acc = V::zero();
-        let mut j = 2;
-        while j < 16 {
-            acc = acc.mul_add_n(s[j], k(j, m));
-            j += 4;
-        }
-        *dm = acc;
-    }
+    let b = odd_projection::<V, 8, _>(s, &DCT16_DENSE_KERNEL, 16);
+    let d = odd_projection::<V, 4, _>(s, &DCT16_DENSE_KERNEL, 16);
     let f = [
         s[4].mul_n(k(4, 0)).mul_add_n(s[12], k(12, 0)),
         s[4].mul_n(k(4, 1)).mul_add_n(s[12], k(12, 1)),
@@ -904,37 +928,17 @@ fn g_dct16<V: Lane>(c: &mut [V]) {
 /// Flat size-32 lane DCT — lane translation of the scalar [`inv_dct32`].
 #[allow(dead_code)]
 fn g_dct32<V: Lane>(c: &mut [V]) {
-    let mut s = [V::zero(); 32];
-    s.copy_from_slice(&c[..32]);
+    let s = c.first_chunk::<32>().expect("dct32 needs len 32");
+    // A lane group covers four independent transforms. Skip trailing
+    // frequency groups only if every one of their lanes is zero.
+    let Some(last) = s.as_chunks::<4>().0.iter().rposition(|g| !V::all_zero(g)) else {
+        return;
+    };
+    let active = (last + 1) * 4;
     let k = |j: usize, m: usize| DCT32_DENSE_KERNEL[j * 32 + m] as i32;
-    let mut b = [V::zero(); 16];
-    for (m, bm) in b.iter_mut().enumerate() {
-        let mut acc = V::zero();
-        let mut j = 1;
-        while j < 32 {
-            acc = acc.mul_add_n(s[j], k(j, m));
-            j += 2;
-        }
-        *bm = acc;
-    }
-    let mut d = [V::zero(); 8];
-    for (m, dm) in d.iter_mut().enumerate() {
-        let mut acc = V::zero();
-        let mut j = 2;
-        while j < 32 {
-            acc = acc.mul_add_n(s[j], k(j, m));
-            j += 4;
-        }
-        *dm = acc;
-    }
-    let mut f = [V::zero(); 4];
-    for (m, fm) in f.iter_mut().enumerate() {
-        *fm = s[4]
-            .mul_n(k(4, m))
-            .mul_add_n(s[12], k(12, m))
-            .mul_add_n(s[20], k(20, m))
-            .mul_add_n(s[28], k(28, m));
-    }
+    let b = odd_projection::<V, 16, _>(s, &DCT32_DENSE_KERNEL, active);
+    let d = odd_projection::<V, 8, _>(s, &DCT32_DENSE_KERNEL, active);
+    let f = odd_projection::<V, 4, _>(s, &DCT32_DENSE_KERNEL, active);
     let h = [
         s[8].mul_n(k(8, 0)).mul_add_n(s[24], k(24, 0)),
         s[8].mul_n(k(8, 1)).mul_add_n(s[24], k(24, 1)),
@@ -1042,72 +1046,38 @@ fn inv_txfm_passes_lanes<V: Lane>(
     let (sw, sh) = (w.min(32), h.min(32));
     let area = sw * sh;
     assert!(area <= tmp_arr.len() && sw % 4 == 0 && sh % 4 == 0);
-    let coeff = &coeff[..area];
-    let tmp = &mut tmp_arr[..area];
-
-    for (col, row) in tmp.chunks_exact_mut(sw).enumerate() {
-        for (slot, &v) in row.iter_mut().zip(coeff.iter().skip(col).step_by(sh)) {
-            let v = if is_rect2 { (v * 181 + 128) >> 8 } else { v };
-            // The decoder clamps each dequantized coefficient before the first
-            // inverse-transform pass.  Large TX64 coefficients reach this range
-            // at low qidx; omitting the clamp makes the SIMD encoder reconstruct
-            // a different reference picture even though the emitted levels are
-            // valid and entropy-decode correctly.
-            *slot = v.clamp(coef_clip_min, coef_clip_max);
-        }
-    }
+    let cols = sw / 4;
+    let rows = sh / 4;
+    let coeff = coeff[..area].as_chunks::<4>().0;
+    let tmp = tmp_arr[..area].as_chunks_mut::<4>().0;
     let mut lanes = [V::zero(); 32];
-    // Row pass: 4 consecutive rows per group.
-    for group in tmp.chunks_exact_mut(4 * sw) {
-        {
-            let mut rows = group.chunks_exact(sw);
-            let (r0, r1, r2, r3) = (
-                rows.next().unwrap(),
-                rows.next().unwrap(),
-                rows.next().unwrap(),
-                rows.next().unwrap(),
-            );
-            for (lane, (((&a, &b), &cc), &d)) in lanes[..sw]
-                .iter_mut()
-                .zip(r0.iter().zip(r1).zip(r2).zip(r3))
-            {
-                *lane = V::from4([a, b, cc, d]);
-            }
+    // A vector holds one group of four rows. The input already has the
+    // required column-major layout.
+    for (g, group) in tmp.chunks_exact_mut(sw).enumerate() {
+        for (lane, col) in lanes[..sw].iter_mut().zip(coeff.chunks_exact(rows)) {
+            *lane = V::from4(col[g].map(|v| {
+                let v = if is_rect2 { (v * 181 + 128) >> 8 } else { v };
+                v.clamp(coef_clip_min, coef_clip_max)
+            }));
         }
         first(&mut lanes[..sw]);
-        {
-            let mut rows = group.chunks_exact_mut(sw);
-            let (r0, r1, r2, r3) = (
-                rows.next().unwrap(),
-                rows.next().unwrap(),
-                rows.next().unwrap(),
-                rows.next().unwrap(),
-            );
-            for (lane, (((s0, s1), s2), s3)) in lanes[..sw]
-                .iter()
-                .zip(r0.iter_mut().zip(r1).zip(r2).zip(r3))
-            {
-                let a = lane.to4();
-                *s0 = a[0];
-                *s1 = a[1];
-                *s2 = a[2];
-                *s3 = a[3];
+        // Round and clip while transposing each 4x4 tile into the vectors
+        // consumed by the column pass.
+        for (x, block) in lanes[..sw].as_chunks::<4>().0.iter().enumerate() {
+            let a = block.map(|lane| lane.round_clip(s0, row_clip_min, row_clip_max));
+            for (i, v) in V::transpose4(a).into_iter().enumerate() {
+                group[i * cols + x] = v.to4();
             }
         }
     }
-    let rnd0 = (1 << s0) >> 1;
-    for v in tmp.iter_mut() {
-        *v = ((*v + rnd0) >> s0).clamp(row_clip_min, row_clip_max);
-    }
     // Column pass: 4 columns per group.
-    for xg in (0..sw).step_by(4) {
-        for (lane, row) in lanes[..sh].iter_mut().zip(tmp.chunks_exact(sw)) {
-            let q: [i32; 4] = *row[xg..].first_chunk().unwrap();
-            *lane = V::from4(q);
+    for x in 0..cols {
+        for (lane, row) in lanes[..sh].iter_mut().zip(tmp.chunks_exact(cols)) {
+            *lane = V::from4(row[x]);
         }
         second(&mut lanes[..sh]);
-        for (lane, row) in lanes[..sh].iter().zip(tmp.chunks_exact_mut(sw)) {
-            row[xg..xg + 4].copy_from_slice(&lane.to4());
+        for (lane, row) in lanes[..sh].iter().zip(tmp.chunks_exact_mut(cols)) {
+            row[x] = lane.to4();
         }
     }
     (sw, sh, w, h, s1)
@@ -1150,6 +1120,35 @@ mod neon_lane {
             a
         }
         #[inline]
+        fn all_zero(block: &[Self]) -> bool {
+            unsafe {
+                let mask = block.iter().fold(vdupq_n_s32(0), |m, v| vorrq_s32(m, v.0));
+                vmaxvq_u32(vreinterpretq_u32_s32(mask)) == 0
+            }
+        }
+        #[inline]
+        fn round_clip(self, shift: i32, lo: i32, hi: i32) -> Self {
+            unsafe {
+                let a = vrshlq_s32(self.0, vdupq_n_s32(-shift));
+                N4(vminq_s32(vmaxq_s32(a, vdupq_n_s32(lo)), vdupq_n_s32(hi)))
+            }
+        }
+        #[inline]
+        fn transpose4([a, b, c, d]: [Self; 4]) -> [Self; 4] {
+            unsafe {
+                let p = vreinterpretq_s64_s32(vtrn1q_s32(a.0, b.0));
+                let q = vreinterpretq_s64_s32(vtrn2q_s32(a.0, b.0));
+                let r = vreinterpretq_s64_s32(vtrn1q_s32(c.0, d.0));
+                let t = vreinterpretq_s64_s32(vtrn2q_s32(c.0, d.0));
+                [
+                    N4(vreinterpretq_s32_s64(vtrn1q_s64(p, r))),
+                    N4(vreinterpretq_s32_s64(vtrn1q_s64(q, t))),
+                    N4(vreinterpretq_s32_s64(vtrn2q_s64(p, r))),
+                    N4(vreinterpretq_s32_s64(vtrn2q_s64(q, t))),
+                ]
+            }
+        }
+        #[inline]
         fn zero() -> N4 {
             unsafe { N4(vdupq_n_s32(0)) }
         }
@@ -1171,6 +1170,79 @@ mod neon_lane {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sparse_dct_reconstruction_matches_full_passes() {
+        use super::{DIM, inv_txfm_passes, inv_txfm_recon_ac_f32};
+        for (tx, &(tw, th, _, _)) in DIM.iter().enumerate() {
+            let (w, h) = (4 * tw, 4 * th);
+            let (sw, sh) = (w.min(32), h.min(32));
+            if sw != 32 && sh != 32 {
+                continue;
+            }
+            let mut coeff = [0; 1024];
+            let mut tmp = [0; 1024];
+            let mut out = vec![0.; w * h];
+            let pred = |i: usize| (i as i32 * 137) & 1023;
+            for k in 0..32 {
+                // Exercise both sides of every SIMD group boundary with a
+                // single live lane, including negative coefficients.
+                let idx = k.min(sw - 1) * sh + k.min(sh - 1);
+                coeff[idx] = if k % 2 == 0 { 1729 } else { -1729 };
+                let (_, _, _, _, shift) = inv_txfm_passes(&mut tmp, &coeff, 0, tx, 10);
+                inv_txfm_recon_ac_f32(&mut out, &coeff, 0, tx, 10, pred);
+                for (i, &v) in out.iter().enumerate() {
+                    let pos = (i / w * sh / h) * sw + (i % w * sw / w);
+                    let r = (tmp[pos] + (1 << (shift - 1))) >> shift;
+                    let expected = (pred(i) + r.clamp(-1024, 1023)).clamp(0, 1023);
+                    assert_eq!(v, expected as f32, "tx={tx} k={k} i={i}");
+                }
+                coeff[idx] = 0;
+            }
+        }
+    }
+
+    #[test]
+    fn dct_dc_reconstruction_matches_full_passes() {
+        use super::{DIM, inv_txfm_passes, inv_txfm_recon_f32};
+        for (tx, &(tw, th, _, _)) in DIM.iter().enumerate() {
+            let (w, h) = (4 * tw, 4 * th);
+            for bd in [8, 10, 12] {
+                let lim = 1 << (bd + 7);
+                let max = (1 << bd) - 1;
+                let pred = |i: usize| (i as i32 * 137) & max;
+                for dc in [
+                    -lim - 33,
+                    -lim,
+                    -513,
+                    -128,
+                    -65,
+                    -1,
+                    0,
+                    1,
+                    31,
+                    64,
+                    129,
+                    511,
+                    lim - 1,
+                    lim + 137,
+                ] {
+                    let mut coeff = [0; 1024];
+                    coeff[0] = dc;
+                    let mut tmp = [0; 1024];
+                    let (sw, sh, _, _, shift) = inv_txfm_passes(&mut tmp, &coeff, 0, tx, bd);
+                    let mut out = vec![0.; w * h];
+                    inv_txfm_recon_f32(&mut out, &coeff, 0, tx, bd, pred);
+                    for (i, &v) in out.iter().enumerate() {
+                        let idx = (i / w * sh / h) * sw + (i % w * sw / w);
+                        let residual = (tmp[idx] + (1 << (shift - 1))) >> shift;
+                        let expected = (pred(i) + residual.clamp(!max, max)).clamp(0, max);
+                        assert_eq!(v, expected as f32, "tx={tx} bd={bd} dc={dc} i={i}");
+                    }
+                }
+            }
+        }
+    }
+
     #[cfg(any(
         all(target_arch = "aarch64", feature = "neon"),
         all(target_arch = "x86_64", feature = "avx")

@@ -230,7 +230,7 @@ fn sse_recon<const N: usize, const D: usize>(
 ) -> i64 {
     debug_assert_eq!(N, D * D);
     debug_assert!(src.w() == D && src.h() == D);
-    rd.sse_recon(pred, resid, src, bd)
+    rd.sse_recon_square::<N, D>(pred, resid, src, bd)
 }
 
 /// The tile decision dispatch's weighted-SSE configuration (per-format

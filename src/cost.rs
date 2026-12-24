@@ -231,7 +231,18 @@ pub(crate) fn br_cum_row_with_table(br_cdf: &[u16], table: &[u32; 32769]) -> [f3
     ]
 }
 
-/// [`hi_tok_cost`] with a caller-hoisted probability-cost table.
+/// Base-range cost including the Golomb tail. Use the same grouping as the
+/// direct CDF walk when this cost is added to a running rate.
+#[inline]
+pub(crate) fn hi_tok_cost(m: u32, row: &[f32; 13]) -> f32 {
+    let mut bits = row[(m - (NUM_BASE_LEVELS + 1) as u32).min(COEFF_BASE_RANGE as u32) as usize];
+    if m >= 15 {
+        bits += golomb_cost(m - 15);
+    }
+    bits
+}
+
+#[cfg(test)]
 pub(crate) fn hi_tok_cost_with_table(m: u32, br_cdf: &[u16], table: &[u32; 32769]) -> f32 {
     let total_br = (m as i32 - (NUM_BASE_LEVELS + 1)).min(COEFF_BASE_RANGE);
     let mut coded = 0i32;

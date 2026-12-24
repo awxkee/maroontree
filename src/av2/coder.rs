@@ -54,12 +54,9 @@ fn plvl_w(rc: i32, bwl: i32) -> i32 {
     (rc >> bwl) * PLVL_STRIDE + (rc & ((1 << bwl) - 1))
 }
 
-fn luma_coeff_context(levels: &[i32], rc: i32, xy: i32) -> (usize, usize) {
-    luma_coeff_context_w(levels, rc, xy, 5)
-}
 fn luma_coeff_context_w(levels: &[i32], rc: i32, xy: i32, bwl: i32) -> (usize, usize) {
     let low_freq = xy < 4;
-    let mut limit: i32 = if low_freq { 5 } else { 3 };
+    let limit: i32 = if low_freq { 5 } else { 3 };
     let p = plvl_w(rc, bwl);
     let neighbor = |dy: i32, dx: i32| -> i32 { levels[(p + dy * PLVL_STRIDE + dx) as usize] };
     let mut low_mag = 0i32;
@@ -71,32 +68,47 @@ fn luma_coeff_context_w(levels: &[i32], rc: i32, xy: i32, bwl: i32) -> (usize, u
     }
     low_mag += neighbor(0, 2).min(limit) + neighbor(2, 0).min(limit);
 
-    let offset;
-    if low_freq {
-        offset = if xy == 0 {
-            0
+    luma_context_from_sums(xy, low_mag, hi_mag)
+}
+
+// Every neighbor contributes min(mag, 5) to the range context and
+// min(mag, 5) or min(mag, 3) to the base context. Cache both in RDOQ,
+// where the same coefficient is read by up to five later decisions.
+// Five taps sum to at most 25 in either byte, so there is no carry.
+#[inline]
+fn packed_rdoq_level(mag: u32) -> u16 {
+    (mag.min(5) | (mag.min(3) << 8)) as u16
+}
+
+#[inline(always)]
+fn rdoq_luma_context(levels: &[u16], rc: i32, bwl: i32) -> (usize, usize) {
+    let xy = (rc >> bwl) + (rc & ((1 << bwl) - 1));
+    let stride = PLVL_STRIDE as usize;
+    let taps = &levels[plvl_w(rc, bwl) as usize..][..2 * stride + 1];
+    let near = taps[1] + taps[stride] + taps[stride + 1];
+    let all = near + taps[2] + taps[2 * stride];
+    let low_mag = if xy < 4 { all & 255 } else { all >> 8 };
+    luma_context_from_sums(xy, low_mag as i32, (near & 255) as i32)
+}
+
+#[inline]
+fn luma_context_from_sums(xy: i32, low_mag: i32, hi_mag: i32) -> (usize, usize) {
+    let low_freq = xy < 4;
+    let (offset, limit) = if low_freq {
+        if xy == 0 {
+            (0, 8)
         } else if xy < 2 {
-            9
+            (9, 6)
         } else {
-            16
-        };
-        limit = if xy == 0 {
-            8
-        } else if xy < 2 {
-            6
-        } else {
-            4
-        };
+            (16, 4)
+        }
+    } else if xy < 6 {
+        (0, 4)
+    } else if xy < 8 {
+        (5, 4)
     } else {
-        offset = if xy < 6 {
-            0
-        } else if xy < 8 {
-            5
-        } else {
-            10
-        };
-        limit = 4;
-    }
+        (10, 4)
+    };
     let hi_range_ctx = (if low_freq && xy > 0 { 7 } else { 0 }) + ((hi_mag + 1) >> 1).min(6);
     let base_ctx = offset + ((low_mag + 1) >> 1).min(limit);
     (base_ctx as usize, hi_range_ctx as usize)
@@ -104,25 +116,19 @@ fn luma_coeff_context_w(levels: &[i32], rc: i32, xy: i32, bwl: i32) -> (usize, u
 
 /// Chroma (2D DCT) token context. `plane_offset` is 0 for U and 4 for V.
 /// Returns `(base_context, hi_range_context)`.
-fn chroma_coeff_context(levels: &[i32], rc: i32, xy: i32, plane_offset: usize) -> (usize, usize) {
-    chroma_coeff_context_w(levels, rc, xy, plane_offset, 5)
-}
-fn chroma_coeff_context_w(
-    levels: &[i32],
-    rc: i32,
-    xy: i32,
-    plane_offset: usize,
-    bwl: i32,
-) -> (usize, usize) {
-    let add_limit: i32 = if xy < 1 { 5 } else { 3 };
-    let p = plvl_w(rc, bwl);
-    let neighbor = |dy: i32, dx: i32| -> i32 { levels[(p + dy * PLVL_STRIDE + dx) as usize] };
-    let (right, below, below_right) = (neighbor(0, 1), neighbor(1, 0), neighbor(1, 1));
-    let low_mag = right.min(add_limit) + below.min(add_limit) + below_right.min(add_limit);
-    let hi_mag = right.min(5) + below.min(5) + below_right.min(5);
-    let base_ctx = plane_offset + (((low_mag + 1) >> 1).min(3)) as usize;
-    let hi_range_ctx = (((hi_mag + 1) >> 1).min(3)) as usize;
-    (base_ctx, hi_range_ctx)
+#[inline(always)]
+fn chroma_coeff_context(levels: &[u16], rc: i32, plane_offset: usize) -> (usize, usize) {
+    // The same packed taps supply both contexts. Only DC uses the
+    // 5-limited sum for its base symbol, AC uses the 3-limited sum.
+    let stride = PLVL_STRIDE as usize;
+    let taps = &levels[plvl(rc) as usize..][..stride + 2];
+    let near = taps[1] + taps[stride] + taps[stride + 1];
+    let hi = near & 255;
+    let low = if rc == 0 { hi } else { near >> 8 };
+    (
+        plane_offset + (((low + 1) >> 1).min(3)) as usize,
+        (((hi + 1) >> 1).min(3)) as usize,
+    )
 }
 
 // ----- high-range residual (avm adaptive Truncated-Rice) -----------------------
@@ -292,7 +298,7 @@ fn encode_eob(
 // ----- trellis RDOQ (encoder-only; bit-exact by construction) ------------------
 //
 // The decoder reconstructs from whatever levels we ship, so we're free to pick
-// levels by rate-distortion instead of round-to-nearest. `luma_level_bits`
+// levels by rate-distortion instead of round-to-nearest. `TokenPrices::bits`
 // mirrors the real token coder (`encode_luma32_token` + base-range), so the rate
 // term is the actual coded cost, contextualised by `luma_coeff_context`. We then
 // (A) RD-optimise each coefficient's magnitude and (B) RD-trim the EOB.
@@ -334,136 +340,157 @@ fn rice_tail_bits(hr: u32) -> f32 {
         .unwrap_or_else(|| 2.0 * ((hr + 1) as f32).log2() + 2.0)
 }
 
-struct LumaRateTable {
-    base_lf: [[f32; 6]; 33],
-    eob_lf: [[f32; 5]; 4],
-    base_hf: [[f32; 4]; 20],
-    eob_hf: [[f32; 3]; 4],
-    br_lf: [[f32; 4]; 14],
-    br_hf: [[f32; 4]; 7],
+// Direct entries include the sign bit and are indexed by magnitude,
+// even at EOB (where the zero entry is unused). Keep the escape entry
+// unsigned: its sign must be added after the range and Rice costs.
+fn token_row<const N: usize>(cdf: &[u16], eob: bool) -> [f32; N] {
+    let first = eob as usize;
+    debug_assert_eq!(N, cdf.len() + first + 1);
+    std::array::from_fn(|level| {
+        if level < first {
+            return 0.0;
+        }
+        let bits = tok_cost(cdf, level - first);
+        if level != 0 && level < N - 1 {
+            bits + 1.0
+        } else {
+            bits
+        }
+    })
 }
 
-impl LumaRateTable {
-    fn new(qc: usize) -> Self {
+struct TokenRates<const LF: usize, const HF: usize, const BR_LF: usize, const BR_HF: usize> {
+    base_lf: [[f32; 6]; LF],
+    base_hf: [[f32; 4]; HF],
+    eob_lf: [[f32; 6]; 4],
+    eob_hf: [[f32; 4]; 4],
+    br_lf: [[f32; 4]; BR_LF],
+    br_hf: [[f32; 4]; BR_HF],
+}
+
+type LumaRateTable = TokenRates<33, 20, 14, 7>;
+type ChromaRateTable = TokenRates<12, 12, 4, 4>;
+
+impl<const LF: usize, const HF: usize, const BR_LF: usize, const BR_HF: usize>
+    TokenRates<LF, HF, BR_LF, BR_HF>
+{
+    fn new(
+        base_lf: &[[u16; 5]; LF],
+        base_hf: &[[u16; 3]; HF],
+        eob_lf: &[[u16; 4]; 4],
+        eob_hf: &[[u16; 2]; 4],
+        br_lf: &[[u16; 3]; BR_LF],
+        br_hf: &[[u16; 3]; BR_HF],
+    ) -> Self {
         Self {
-            base_lf: std::array::from_fn(|ctx| {
-                std::array::from_fn(|symbol| tok_cost(&LUMA32_BASE_TOK_LF_QC[qc][ctx], symbol))
-            }),
-            eob_lf: std::array::from_fn(|ctx| {
-                std::array::from_fn(|symbol| tok_cost(&LUMA32_EOB_TOK_LF_QC[qc][ctx], symbol))
-            }),
-            base_hf: std::array::from_fn(|ctx| {
-                std::array::from_fn(|symbol| tok_cost(&LUMA32_BASE_TOK_HF_QC[qc][ctx], symbol))
-            }),
-            eob_hf: std::array::from_fn(|ctx| {
-                std::array::from_fn(|symbol| tok_cost(&LUMA32_EOB_TOK_HF_QC[qc][ctx], symbol))
-            }),
-            br_lf: std::array::from_fn(|ctx| {
-                std::array::from_fn(|symbol| tok_cost(&BR_TOK_QC[qc][ctx], symbol))
-            }),
-            br_hf: std::array::from_fn(|ctx| {
-                std::array::from_fn(|symbol| tok_cost(&BR_TOK_HF_QC[qc][ctx], symbol))
-            }),
+            base_lf: std::array::from_fn(|i| token_row(&base_lf[i], false)),
+            base_hf: std::array::from_fn(|i| token_row(&base_hf[i], false)),
+            eob_lf: std::array::from_fn(|i| token_row(&eob_lf[i], true)),
+            eob_hf: std::array::from_fn(|i| token_row(&eob_hf[i], true)),
+            br_lf: std::array::from_fn(|i| std::array::from_fn(|s| tok_cost(&br_lf[i], s))),
+            br_hf: std::array::from_fn(|i| std::array::from_fn(|s| tok_cost(&br_hf[i], s))),
         }
     }
-}
 
-impl LumaRateTable {
-    /// Rate table of the TX_16X16 (`size` 16) or TX_8X8 (`size` 8) luma token
-    /// CDFs; the base-range tables are shared by every size.
-    fn new_sized(qc: usize, size: usize) -> Self {
-        let mut t = Self::new(qc);
-        let (base_lf, eob_lf, base_hf, eob_hf) = if size == 16 {
-            (
-                &LUMA16_BASE_TOK_LF_QC[qc],
-                &LUMA16_EOB_TOK_LF_QC[qc],
-                &LUMA16_BASE_TOK_HF_QC[qc],
-                &LUMA16_EOB_TOK_HF_QC[qc],
-            )
-        } else {
-            (
-                &LUMA8_BASE_TOK_LF_QC[qc],
-                &LUMA8_EOB_TOK_LF_QC[qc],
-                &LUMA8_BASE_TOK_HF_QC[qc],
-                &LUMA8_EOB_TOK_HF_QC[qc],
-            )
+    #[inline(always)]
+    fn prices(&self, eob: bool, bc: usize, hc: usize, hf: bool) -> TokenPrices<'_> {
+        let base: &[f32] = match (hf, eob) {
+            (true, false) => &self.base_hf[bc],
+            (true, true) => &self.eob_hf[bc],
+            (false, false) => &self.base_lf[bc],
+            (false, true) => &self.eob_lf[bc],
         };
-        t.base_lf = std::array::from_fn(|ctx| std::array::from_fn(|s| tok_cost(&base_lf[ctx], s)));
-        t.eob_lf = std::array::from_fn(|ctx| std::array::from_fn(|s| tok_cost(&eob_lf[ctx], s)));
-        t.base_hf = std::array::from_fn(|ctx| std::array::from_fn(|s| tok_cost(&base_hf[ctx], s)));
-        t.eob_hf = std::array::from_fn(|ctx| std::array::from_fn(|s| tok_cost(&eob_hf[ctx], s)));
-        t
+        let range = if hf { &self.br_hf[hc] } else { &self.br_lf[hc] };
+        TokenPrices { base, range }
     }
 }
 
-/// [`luma_rate_table`] for the TX_16X16 (`size` 16) and TX_8X8 (`size` 8) tokens.
+#[inline]
 fn luma_rate_table_sized(qc: usize, size: usize) -> &'static LumaRateTable {
-    static T16: std::sync::OnceLock<[LumaRateTable; 4]> = std::sync::OnceLock::new();
-    static T8: std::sync::OnceLock<[LumaRateTable; 4]> = std::sync::OnceLock::new();
-    let t = if size == 16 { &T16 } else { &T8 };
-    &t.get_or_init(|| std::array::from_fn(|q| LumaRateTable::new_sized(q, size)))[qc]
-}
-
-#[inline]
-fn luma_rate_table(qc: usize) -> &'static LumaRateTable {
-    static TABLES: std::sync::OnceLock<[LumaRateTable; 4]> = std::sync::OnceLock::new();
-    &TABLES.get_or_init(|| std::array::from_fn(LumaRateTable::new))[qc]
-}
-
-#[inline]
-fn base_range_bits(level: u32, hi_range_ctx: usize, high_freq: bool, rates: &LumaRateTable) -> f32 {
-    let limit = if high_freq { 3u32 } else { 5u32 };
-    let over = level - limit;
-    let costs = if high_freq {
-        &rates.br_hf[hi_range_ctx]
-    } else {
-        &rates.br_lf[hi_range_ctx]
+    static TABLES: [std::sync::OnceLock<[LumaRateTable; 4]>; 3] =
+        [const { std::sync::OnceLock::new() }; 3];
+    let slot = match size {
+        32 => 2,
+        16 => 1,
+        _ => 0,
     };
-    if over <= 2 {
-        costs[over as usize]
-    } else {
-        costs[3] + rice_tail_bits(level - (limit + 3))
-    }
+    &TABLES[slot].get_or_init(|| {
+        std::array::from_fn(|q| {
+            let (base_lf, base_hf, eob_lf, eob_hf) = match size {
+                32 => (
+                    &LUMA32_BASE_TOK_LF_QC[q],
+                    &LUMA32_BASE_TOK_HF_QC[q],
+                    &LUMA32_EOB_TOK_LF_QC[q],
+                    &LUMA32_EOB_TOK_HF_QC[q],
+                ),
+                16 => (
+                    &LUMA16_BASE_TOK_LF_QC[q],
+                    &LUMA16_BASE_TOK_HF_QC[q],
+                    &LUMA16_EOB_TOK_LF_QC[q],
+                    &LUMA16_EOB_TOK_HF_QC[q],
+                ),
+                _ => (
+                    &LUMA8_BASE_TOK_LF_QC[q],
+                    &LUMA8_BASE_TOK_HF_QC[q],
+                    &LUMA8_EOB_TOK_LF_QC[q],
+                    &LUMA8_EOB_TOK_HF_QC[q],
+                ),
+            };
+            LumaRateTable::new(
+                base_lf,
+                base_hf,
+                eob_lf,
+                eob_hf,
+                &BR_TOK_QC[q],
+                &BR_TOK_HF_QC[q],
+            )
+        })
+    })[qc]
 }
 
-/// Estimated bits to code a luma coefficient of magnitude `level` at the given
-/// context, matching `encode_luma32_token`. ~1-bit sign for nonzero levels.
 #[inline]
-fn luma_level_bits(
-    level: u32,
-    is_eob: bool,
-    base_ctx: usize,
-    hi_range_ctx: usize,
-    high_freq: bool,
-    rates: &LumaRateTable,
-) -> f32 {
-    let mut bits = if !high_freq {
-        if is_eob {
-            if level <= 4 {
-                rates.eob_lf[base_ctx][(level - 1) as usize]
-            } else {
-                rates.eob_lf[base_ctx][4] + base_range_bits(level, hi_range_ctx, false, rates)
-            }
-        } else if level <= 4 {
-            rates.base_lf[base_ctx][level as usize]
-        } else {
-            rates.base_lf[base_ctx][5] + base_range_bits(level, hi_range_ctx, false, rates)
+fn chroma_rate_table(qc: usize) -> &'static ChromaRateTable {
+    static TABLES: std::sync::OnceLock<[ChromaRateTable; 4]> = std::sync::OnceLock::new();
+    // Chroma uses the HF range CDF for both DC and AC.
+    &TABLES.get_or_init(|| {
+        std::array::from_fn(|q| {
+            ChromaRateTable::new(
+                &CHROMA_BASE_TOK_LF_QC[q],
+                &CHROMA_BASE_TOK_HF_QC[q],
+                &CHROMA_EOB_TOK_LF_QC[q],
+                &CHROMA_EOB_TOK_HF_QC[q],
+                &CHROMA_BR_TOK_HF_QC[q],
+                &CHROMA_BR_TOK_HF_QC[q],
+            )
+        })
+    })[qc]
+}
+
+struct TokenPrices<'a> {
+    base: &'a [f32],
+    range: &'a [f32; 4],
+}
+
+impl TokenPrices<'_> {
+    #[inline(always)]
+    fn bits<const CHROMA: bool>(&self, level: u32) -> f32 {
+        let level = level as usize;
+        let escape = self.base.len() - 1;
+        if level < escape {
+            return self.base[level];
         }
-    } else if is_eob {
-        if level <= 2 {
-            rates.eob_hf[base_ctx][(level - 1) as usize]
+        // Chroma DC escapes at 5, but its range symbol still counts from
+        // magnitude 3 and its Rice cost starts immediately at 5.
+        let over = level - escape;
+        let extra = if CHROMA && escape == 5 {
+            self.range[(level - 3).min(3)] + rice_tail_bits(over as u32)
+        } else if over < 3 {
+            self.range[over]
         } else {
-            rates.eob_hf[base_ctx][2] + base_range_bits(level, hi_range_ctx, true, rates)
-        }
-    } else if level <= 2 {
-        rates.base_hf[base_ctx][level as usize]
-    } else {
-        rates.base_hf[base_ctx][3] + base_range_bits(level, hi_range_ctx, true, rates)
-    };
-    if level > 0 {
-        bits += 1.0;
+            self.range[3] + rice_tail_bits((over - 3) as u32)
+        };
+        self.base[escape] + extra + 1.0
     }
-    bits
 }
 
 /// RD-optimise the quantised luma coefficients of one TX_32X32 in place.
@@ -478,21 +505,17 @@ pub(crate) fn rdoq_luma(
     area: usize,
     lambda: f32,
 ) -> f32 {
-    let n = lev.len();
-    let mut eob = 0usize;
-    for (k, &lev) in lev[..n].iter().enumerate() {
-        if lev != 0.0 {
-            eob = k;
-        }
-    }
-    if lev[eob] == 0.0 {
+    let Some(eob) = crate::av2::helpers::active_levels(lev)
+        .iter()
+        .rposition(|&l| l != 0.0)
+    else {
         return 0.0;
-    }
-    let rates = luma_rate_table(qc);
+    };
+    let rates = luma_rate_table_sized(qc, 32);
     let (th1, th2) = (area / 8, area / 4);
-    let mut levels = [0i32; PLVL_BUF];
+    let mut levels = [0u16; PLVL_BUF];
 
-    let ctx_at = |levels: &[i32], k: usize, is_eob: bool| -> (usize, usize) {
+    let ctx_at = |levels: &[u16], k: usize, is_eob: bool| -> (usize, usize) {
         if is_eob {
             let high_freq = k >= LUMA_HI_TO_LOW;
             (
@@ -501,18 +524,8 @@ pub(crate) fn rdoq_luma(
             )
         } else {
             let rc = scan[k] as i32;
-            luma_coeff_context(levels, rc, (rc >> 5) + (rc & 31))
+            rdoq_luma_context(levels, rc, 5)
         }
-    };
-    let store = |levels: &mut [i32], k: usize, mag: i32| {
-        let rc = scan[k] as i32;
-        let high_freq = k >= LUMA_HI_TO_LOW;
-        let limit = if high_freq { 3 } else { 5 };
-        levels[plvl(rc) as usize] = if mag < limit {
-            mag
-        } else {
-            limit + (mag - limit).min(3)
-        };
     };
 
     // Phase A: per-coefficient magnitude RD (EOB fixed).
@@ -523,10 +536,22 @@ pub(crate) fn rdoq_luma(
         let a = prm[k];
         let q = lev[k].abs() as u32;
         let (bc, hc) = ctx_at(&levels, k, is_eob);
-        let lo = if is_eob { 1u32 } else { 0u32 };
+        if q == 0 {
+            // Zero uses only a base context. It neither changes the
+            // packed neighbourhood nor needs a range price.
+            total_bits += if high_freq {
+                rates.base_hf[bc][0]
+            } else {
+                rates.base_lf[bc][0]
+            };
+            continue;
+        }
+        let prices = rates.prices(is_eob, bc, hc, high_freq);
+        let lo = is_eob as u32;
         let hi = q.max(lo);
         let mut best_l = hi;
         let mut best_cost = f32::INFINITY;
+        let mut best_rate = 0.0;
         // Downward from the rounded level: below it the distortion only grows and
         // the bits are never negative, so once the distortion alone exceeds the
         // best cost no lower level can win. `<=` keeps the smallest level on ties
@@ -536,38 +561,33 @@ pub(crate) fn rdoq_luma(
             if lambda >= 0.0 && d > best_cost {
                 break;
             }
-            let r = luma_level_bits(l, is_eob, bc, hc, high_freq, rates);
+            let r = prices.bits::<false>(l);
             let cost = d + lambda * r;
             if cost <= best_cost {
                 best_cost = cost;
+                best_rate = r;
                 best_l = l;
             }
         }
         lev[k] = best_l as f32 * lev[k].signum();
-        store(&mut levels, k, best_l as i32);
-        total_bits += luma_level_bits(best_l, is_eob, bc, hc, high_freq, rates);
+        levels[plvl(scan[k] as i32) as usize] = packed_rdoq_level(best_l);
+        total_bits += best_rate;
     }
 
     // Phase B: EOB RD-trim.
-    loop {
-        let mut last = None;
-        for (k, &lev) in lev[..=eob].iter().enumerate() {
-            if lev != 0.0 {
-                last = Some(k);
-            }
-        }
-        let Some(p) = last else { break };
-        if p == 0 {
-            break;
+    // Walk the nonzero tail once. A drop can only move the EOB left.
+    for p in (1..=eob).rev() {
+        if lev[p] == 0.0 {
+            continue;
         }
         let high_freq = p >= LUMA_HI_TO_LOW;
         let (bc, hc) = ctx_at(&levels, p, true);
         let a = prm[p];
-        let drop_bits = luma_level_bits(lev[p].abs() as u32, true, bc, hc, high_freq, rates);
+        let drop_bits = rates
+            .prices(true, bc, hc, high_freq)
+            .bits::<false>(lev[p].abs() as u32);
         if lambda * drop_bits > a * a {
             lev[p] = 0.0;
-            let rc = scan[p] as i32;
-            levels[plvl(rc) as usize] = 0;
             total_bits -= drop_bits;
         } else {
             break;
@@ -590,9 +610,28 @@ pub(crate) fn rdoq_luma_sq(
     bwl: i32,
     lambda: f32,
 ) {
+    match bwl {
+        3 => rdoq_luma_sq_impl::<3>(prm, lev, qc, scan, lambda),
+        4 => rdoq_luma_sq_impl::<4>(prm, lev, qc, scan, lambda),
+        _ => unreachable!("square RDOQ requires an 8x8 or 16x16 transform"),
+    }
+}
+
+#[inline]
+fn rdoq_luma_sq_impl<const BWL: i32>(
+    prm: &[f32],
+    lev: &mut [f32],
+    qc: usize,
+    scan: &[u16],
+    lambda: f32,
+) {
+    let bwl = BWL;
     let area = 1usize << (2 * bwl);
     let n = lev.len().min(area);
-    let Some(mut eob) = lev[..n].iter().rposition(|&l| l != 0.0) else {
+    let Some(eob) = crate::av2::helpers::active_levels(&lev[..n])
+        .iter()
+        .rposition(|&l| l != 0.0)
+    else {
         return;
     };
     let rates = luma_rate_table_sized(qc, 1 << bwl);
@@ -612,33 +651,35 @@ pub(crate) fn rdoq_luma_sq(
             )
         }
     };
-    let mut levels = [0i32; PLVL_BUF];
-    let store = |levels: &mut [i32], k: usize, mag: i32| {
-        let limit = if high_freq(k) { 3 } else { 5 };
-        levels[plvl_w(scan[k] as i32, bwl) as usize] = if mag < limit {
-            mag
-        } else {
-            limit + (mag - limit).min(3)
-        };
-    };
+    // At most 16 rows plus the two rows read by the context taps.
+    let mut levels = [0u16; 18 * PLVL_STRIDE as usize];
+
     for k in (0..=eob).rev() {
         let is_eob = k == eob;
-        let hf = high_freq(k);
         let a = prm[k];
+        // The dead zone can hide a rounded one. Compare the exact
+        // rounded sum before converting it to unsigned magnitude.
+        let upper = lev[k].abs().max(a + 0.5);
+        if !is_eob && upper < 1.0 {
+            lev[k] = 0.0;
+            continue;
+        }
+        let lo = is_eob as u32;
+        let hi = (upper as u32).max(lo);
+        let hf = high_freq(k);
         let (bc, hc) = if is_eob {
             eob_ctx(k)
         } else {
             let rc = scan[k] as i32;
-            luma_coeff_context_w(&levels, rc, (rc >> bwl) + (rc & mask), bwl)
+            rdoq_luma_context(&levels, rc, bwl)
         };
-        let lo = is_eob as u32;
-        let hi = (lev[k].abs() as u32).max((a + 0.5) as u32).max(lo);
+        let prices = rates.prices(is_eob, bc, hc, hf);
         // Candidates: the rounded level, one below it, and zero (or 1 at the EOB).
         let mut best_l = hi;
         let mut best_cost = f32::INFINITY;
         for l in [hi, hi.saturating_sub(1).max(lo), lo] {
             let d = (a - l as f32) * (a - l as f32);
-            let cost = d + lambda * luma_level_bits(l, is_eob, bc, hc, hf, rates);
+            let cost = d + lambda * prices.bits::<false>(l);
             if cost < best_cost {
                 best_cost = cost;
                 best_l = l;
@@ -649,100 +690,28 @@ pub(crate) fn rdoq_luma_sq(
         }
         let sign = if lev[k] < 0.0 { -1.0 } else { 1.0 };
         lev[k] = best_l as f32 * sign;
-        store(&mut levels, k, best_l as i32);
+        levels[plvl_w(scan[k] as i32, bwl) as usize] = packed_rdoq_level(best_l);
     }
     // EOB trim: drop the last nonzero while its rate outweighs its distortion.
-    while eob > 0 {
-        let Some(p) = lev[..=eob].iter().rposition(|&l| l != 0.0) else {
-            return;
-        };
-        eob = p;
-        if p == 0 {
-            break;
+    for p in (1..=eob).rev() {
+        if lev[p] == 0.0 {
+            continue;
         }
         let (bc, hc) = eob_ctx(p);
         let a = prm[p];
         let m = lev[p].abs() as u32;
-        let keep =
-            (a - m as f32).powi(2) + lambda * luma_level_bits(m, true, bc, hc, high_freq(p), rates);
+        let keep = (a - m as f32).powi(2)
+            + lambda * rates.prices(true, bc, hc, high_freq(p)).bits::<false>(m);
         if a * a < keep {
             lev[p] = 0.0;
-            levels[plvl_w(scan[p] as i32, bwl) as usize] = 0;
         } else {
             break;
         }
     }
 }
 
-/// Estimated bits to code a chroma coefficient of magnitude `level` at the given
-/// context, matching `encode_chroma_tokens_scan`. The chroma frequency split is
-/// simply DC (`is_dc`, scan position 0) vs. everything-else (high-frequency); the
-/// base-range tail always uses the chroma HF BR table. ~1-bit sign for nonzero
-/// levels.
-fn chroma_level_bits(
-    level: u32,
-    is_eob: bool,
-    is_dc: bool,
-    base_ctx: usize,
-    hi_range_ctx: usize,
-    qc: usize,
-) -> f32 {
-    let mut bits = if is_dc {
-        if is_eob {
-            // sym_chr_eob_lf (4 syms): mag-1 for mag<=4, else saturate at 4 + tail.
-            if level <= 4 {
-                tok_cost(&CHROMA_EOB_TOK_LF_QC[qc][0], (level - 1) as usize)
-            } else {
-                tok_cost(&CHROMA_EOB_TOK_LF_QC[qc][0], 4)
-                    + chroma_base_range_bits(level, hi_range_ctx, true, qc)
-            }
-        } else if level <= 4 {
-            tok_cost(&CHROMA_BASE_TOK_LF_QC[qc][base_ctx], level as usize)
-        } else {
-            tok_cost(&CHROMA_BASE_TOK_LF_QC[qc][base_ctx], 5)
-                + chroma_base_range_bits(level, hi_range_ctx, true, qc)
-        }
-    } else if is_eob {
-        // sym_chr_eob_hf (2 syms): mag-1 for mag<=2, else saturate at 2 + tail.
-        // The HF EOB context (1 + (eob>th1) + (eob>th2)) is folded into base_ctx
-        // by the caller.
-        if level <= 2 {
-            tok_cost(&CHROMA_EOB_TOK_HF_QC[qc][base_ctx], (level - 1) as usize)
-        } else {
-            tok_cost(&CHROMA_EOB_TOK_HF_QC[qc][base_ctx], 2)
-                + chroma_base_range_bits(level, hi_range_ctx, false, qc)
-        }
-    } else if level <= 2 {
-        tok_cost(&CHROMA_BASE_TOK_HF_QC[qc][base_ctx], level as usize)
-    } else {
-        tok_cost(&CHROMA_BASE_TOK_HF_QC[qc][base_ctx], 3)
-            + chroma_base_range_bits(level, hi_range_ctx, false, qc)
-    };
-    if level > 0 {
-        bits += 1.0;
-    }
-    bits
-}
-
-/// Chroma high-range residual bits: the chroma BR symbol (limit 3, HF BR table)
-/// plus the adaptive-Rice/Golomb tail for magnitudes beyond `max_base_range`
-/// (5 for DC, 6 for HF — the threshold the sign pass uses for `encode_high_range`).
-fn chroma_base_range_bits(level: u32, hi_range_ctx: usize, is_dc: bool, qc: usize) -> f32 {
-    let over = level - 3; // BR symbol residual (max_base_range for the BR symbol is 3)
-    let bits = if over <= 2 {
-        tok_cost(&CHROMA_BR_TOK_HF_QC[qc][hi_range_ctx], over as usize)
-    } else {
-        tok_cost(&CHROMA_BR_TOK_HF_QC[qc][hi_range_ctx], 3)
-    };
-    // Adaptive-Rice tail beyond the sign-pass threshold.
-    let max_base_range = if is_dc { 5u32 } else { 6u32 };
-    if level >= max_base_range {
-        bits + rice_tail_bits(level - max_base_range)
-    } else {
-        bits
-    }
-}
-
+/// Return the highest scan index considered as EOB before trimming,
+/// or zero if no AC coefficient was present.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn rdoq_chroma(
     prm: &[f32],
@@ -752,25 +721,22 @@ pub(crate) fn rdoq_chroma(
     area: usize,
     plane_offset: usize,
     lambda: f32,
-) -> f32 {
-    let n = lev.len();
-    let mut eob = 0usize;
-    for (k, &l) in lev[..n].iter().enumerate() {
-        if l != 0.0 {
-            eob = k;
-        }
-    }
-    if lev[eob] == 0.0 {
-        return 0.0;
-    }
+) -> usize {
+    let Some(eob) = crate::av2::helpers::active_levels(lev)
+        .iter()
+        .rposition(|&l| l != 0.0)
+    else {
+        return 0;
+    };
     let (th1, th2) = (area / 8, area / 4);
-    let mut levels = [0i32; PLVL_BUF];
+    let mut levels = [0u16; PLVL_BUF];
+    let rates = chroma_rate_table(qc);
 
     // Context for a coefficient at scan position `k`. For EOB the chroma model
     // uses a fixed DC context (0) or the HF eob-position bucket; for non-EOB it
     // uses the neighbor-level chroma context (with the U/V plane offset folded in
     // by `chroma_coeff_context`).
-    let ctx_at = |levels: &[i32], k: usize, is_eob: bool, is_dc: bool| -> (usize, usize) {
+    let ctx_at = |levels: &[u16], k: usize, is_eob: bool, is_dc: bool| -> (usize, usize) {
         if is_eob {
             if is_dc {
                 (0, 0)
@@ -779,23 +745,23 @@ pub(crate) fn rdoq_chroma(
             }
         } else {
             let rc = scan[k] as i32;
-            chroma_coeff_context(levels, rc, (rc >> 5) + (rc & 31), plane_offset)
+            chroma_coeff_context(levels, rc, plane_offset)
         }
     };
-    let store = |levels: &mut [i32], k: usize, mag: i32| {
-        let rc = scan[k] as i32;
-        levels[plvl(rc) as usize] = mag.min(5);
-    };
-
     // Phase A: per-coefficient magnitude RD (EOB fixed).
-    let mut total_bits = 0.0f32;
     for k in (0..=eob).rev() {
+        // Chroma only considers magnitudes up to the initial level. A
+        // zero cannot be the EOB or affect the zero-initialized context.
+        if lev[k] == 0.0 {
+            continue;
+        }
         let is_eob = k == eob;
         let is_dc = k == 0;
         let a = prm[k];
         let q = lev[k].abs() as u32;
         let (bc, hc) = ctx_at(&levels, k, is_eob, is_dc);
-        let lo = if is_eob { 1u32 } else { 0u32 };
+        let prices = rates.prices(is_eob, bc, hc, !is_dc);
+        let lo = is_eob as u32;
         let hi = q.max(lo);
         let mut best_l = hi;
         let mut best_cost = f32::INFINITY;
@@ -805,7 +771,7 @@ pub(crate) fn rdoq_chroma(
             if lambda >= 0.0 && d > best_cost {
                 break;
             }
-            let r = chroma_level_bits(l, is_eob, is_dc, bc, hc, qc);
+            let r = prices.bits::<true>(l);
             let cost = d + lambda * r;
             if cost <= best_cost {
                 best_cost = cost;
@@ -813,37 +779,55 @@ pub(crate) fn rdoq_chroma(
             }
         }
         lev[k] = best_l as f32 * lev[k].signum();
-        store(&mut levels, k, best_l as i32);
-        total_bits += chroma_level_bits(best_l, is_eob, is_dc, bc, hc, qc);
+        levels[plvl(scan[k] as i32) as usize] = packed_rdoq_level(best_l);
     }
 
     // Phase B: EOB RD-trim — drop trailing nonzero coefficients while the bit
     // saving outweighs the distortion of zeroing them.
-    loop {
-        let mut last = None;
-        for (k, &l) in lev[..=eob].iter().enumerate() {
-            if l != 0.0 {
-                last = Some(k);
-            }
+    // Walk the nonzero tail once. A drop can only move the EOB left.
+    for p in (1..=eob).rev() {
+        if lev[p] == 0.0 {
+            continue;
         }
-        let Some(p) = last else { break };
-        if p == 0 {
-            break;
-        }
-        let is_dc = p == 0;
-        let (bc, hc) = ctx_at(&levels, p, true, is_dc);
+        let (bc, hc) = ctx_at(&levels, p, true, false);
         let a = prm[p];
-        let drop_bits = chroma_level_bits(lev[p].abs() as u32, true, is_dc, bc, hc, qc);
+        let drop_bits = rates
+            .prices(true, bc, hc, true)
+            .bits::<true>(lev[p].abs() as u32);
         if lambda * drop_bits > a * a {
             lev[p] = 0.0;
-            let rc = scan[p] as i32;
-            levels[plvl(rc) as usize] = 0;
-            total_bits -= drop_bits;
         } else {
             break;
         }
     }
-    total_bits
+    eob
+}
+
+#[test]
+fn chroma_rdoq_reports_eob_before_tx64_trim() {
+    let scan = &crate::av2::tables::SCAN;
+    for k in [0, 127, 128, 129, 256, 257] {
+        let mut lev = vec![0.0; 1024];
+        lev[0] = 3.0;
+        lev[k] = 1.0;
+        let mut prm = lev.clone();
+        prm[k] = 0.55;
+        for plane in [0, 4] {
+            let mut emitted = lev.clone();
+            rdoq_chroma(&prm, &mut emitted, 1, scan, 1024, plane, 1.0);
+            for area in [2048, 4096] {
+                let mut trial = lev.clone();
+                let initial = rdoq_chroma(&prm, &mut trial, 1, scan, area, plane, 1.0);
+                assert_eq!(initial, k);
+                if k != 0 {
+                    assert_eq!(trial[k], 0.0);
+                }
+                if initial <= 128 {
+                    assert_eq!(trial, emitted);
+                }
+            }
+        }
+    }
 }
 
 struct ReverseCoeffCursor<'a> {
@@ -4634,6 +4618,74 @@ fn encode_luma_palette_map(enc: &mut RangeEncoder, palette: &crate::av2::lossles
                 let (ctx, order) = crate::av2::palette::color_ctx(&palette.map, w, y, x, size);
                 let symbol = order[..size].iter().position(|&v| v == color).unwrap();
                 enc.sym_palette_y_color(size, ctx, symbol);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod rdoq_tests {
+    use super::*;
+
+    #[test]
+    fn chroma_prices_match_token_cdfs() {
+        for qc in 0..4 {
+            let rates = chroma_rate_table(qc);
+            for eob in [false, true] {
+                for dc in [false, true] {
+                    for bc in 0..if eob { 4 } else { 12 } {
+                        let cdf: &[u16] = match (dc, eob) {
+                            (true, true) => &CHROMA_EOB_TOK_LF_QC[qc][bc],
+                            (true, false) => &CHROMA_BASE_TOK_LF_QC[qc][bc],
+                            (false, true) => &CHROMA_EOB_TOK_HF_QC[qc][bc],
+                            (false, false) => &CHROMA_BASE_TOK_HF_QC[qc][bc],
+                        };
+                        for hc in 0..4 {
+                            let prices = rates.prices(eob, bc, hc, !dc);
+                            for m in eob as usize..=20 {
+                                let symbol = m - eob as usize;
+                                let mut bits = tok_cost(cdf, symbol.min(cdf.len()));
+                                if symbol >= cdf.len() {
+                                    let mut br =
+                                        tok_cost(&CHROMA_BR_TOK_HF_QC[qc][hc], (m - 3).min(3));
+                                    let tail = if dc { 5 } else { 6 };
+                                    if m >= tail {
+                                        br += rice_tail_bits((m - tail) as u32);
+                                    }
+                                    bits += br;
+                                }
+                                if m != 0 {
+                                    bits += 1.0;
+                                }
+                                assert_eq!(prices.bits::<true>(m as u32).to_bits(), bits.to_bits());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn packed_context_matches_luma_tokens() {
+        for bwl in [3, 4, 5] {
+            let mask = (1 << bwl) - 1;
+            for seed in 0..16 {
+                let mut raw = [0i32; PLVL_BUF];
+                let mut packed = [0u16; PLVL_BUF];
+                for rc in 0..1 << (2 * bwl) {
+                    let i = plvl_w(rc, bwl) as usize;
+                    let mag = (rc * 13 + seed * 7 + (rc >> bwl) * 3) & 15;
+                    raw[i] = mag;
+                    packed[i] = packed_rdoq_level(mag as u32);
+                }
+                for rc in 0..1 << (2 * bwl) {
+                    let xy = (rc >> bwl) + (rc & mask);
+                    assert_eq!(
+                        rdoq_luma_context(&packed, rc, bwl),
+                        luma_coeff_context_w(&raw, rc, xy, bwl)
+                    );
+                }
             }
         }
     }

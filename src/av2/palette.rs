@@ -248,16 +248,39 @@ pub(crate) fn color_ctx(
     (ctx, order)
 }
 
+// A valid neighbor index is always below the palette size. In the
+// eight-color order, the unused colors therefore form a suffix. Index the
+// order by (left, top, diagonal) and take its first n entries for any n.
+struct MapContext {
+    ctx: u8,
+    order: [u8; MAX_COLORS],
+}
+
+impl MapContext {
+    fn from_neighbors(key: usize) -> Self {
+        let left = (key >> 6) as u8;
+        let top = ((key >> 3) & 7) as u8;
+        let diag = (key & 7) as u8;
+        let (ctx, order) = color_ctx(&[diag, top, left, 0], 2, 1, 1, MAX_COLORS);
+        Self {
+            ctx: ctx as u8,
+            order,
+        }
+    }
+}
+
 struct Bits {
     mode: [f32; 2],
     size: [f32; 7],
     row: [[f32; 3]; 4],
     color: [[[f32; 8]; 5]; 7],
+    neighbors: [MapContext; 512],
 }
 
 fn bits() -> &'static Bits {
     static B: OnceLock<Bits> = OnceLock::new();
     B.get_or_init(|| Bits {
+        neighbors: std::array::from_fn(MapContext::from_neighbors),
         mode: std::array::from_fn(|s| RangeEncoder::symbol_bits(&[Y_MODE_ICDF], s, 2)),
         size: std::array::from_fn(|s| RangeEncoder::symbol_bits(&Y_SIZE_ICDF, s, 7)),
         row: std::array::from_fn(|c| {
@@ -403,7 +426,7 @@ pub(crate) fn emit_map(enc: &mut RangeEncoder, p: &Palette) {
 /// k in 1..=kmax the cluster means (rounded) and the optimal SSE, via
 /// F(k, j) = min F(k-1, i) + C(i, j).
 fn dp_centers(hist: &[(f64, f64, f64)], kmax: usize, maxv: f64) -> Vec<(Vec<u16>, f64)> {
-    // At most 64 distinct values (`search` bails beyond), at most MAX_COLORS sizes.
+    // At most 32 distinct values in the search, at most MAX_COLORS sizes.
     let n = hist.len();
     assert!(n <= 64 && kmax <= MAX_COLORS);
     let mut pw = [0f64; 65];
@@ -424,14 +447,20 @@ fn dp_centers(hist: &[(f64, f64, f64)], kmax: usize, maxv: f64) -> Vec<(Vec<u16>
     let mut f = [[f64::INFINITY; 65]; MAX_COLORS + 1];
     let mut arg = [[0usize; 65]; MAX_COLORS + 1];
     f[0][0] = 0.0;
-    for k in 1..=kmax {
-        for j in k..=n {
+    // Each transition reads an earlier end point. Visit end points first
+    // so that the same bin cost is shared by every possible palette size.
+    let mut costs = [0.0; 64];
+    for j in 1..=n {
+        for (i, v) in costs[..j].iter_mut().enumerate() {
+            *v = cost(i, j);
+        }
+        for k in 1..=kmax.min(j) {
             let mut best = f64::INFINITY;
             let mut bi = k - 1;
-            for (i, &fi) in f[k - 1][..=n].iter().enumerate().take(j).skip(k - 1) {
-                let c = fi + cost(i, j);
-                if c < best {
-                    best = c;
+            for (i, &c) in costs[..j].iter().enumerate().skip(k - 1) {
+                let candidate = f[k - 1][i] + c;
+                if candidate < best {
+                    best = candidate;
                     bi = i;
                 }
             }
@@ -483,8 +512,7 @@ fn build_map(
     let mut map = vec![0u8; w * h];
     let mut flags = vec![0u8; lines];
     let (mut sse, mut nbits) = (0f32, 0f32);
-    let mut line_buf = [0u8; 64];
-    let line = &mut line_buf[..len];
+    let mut single = 0u8;
     let mut prev = 0usize;
     for l in 0..lines {
         let rctx = if l == 0 { 3 } else { prev };
@@ -494,9 +522,15 @@ fn build_map(
             if l == 0 {
                 uniform_bits(c, n)
             } else {
-                let (y, x) = if transposed { (0, l) } else { (l, 0) };
-                let (ctx, order) = color_ctx(map, w, y, x, n);
-                cb[ctx][order[..n].iter().position(|&v| v as usize == c).unwrap()]
+                // Only one neighbor on the outer edge. It comes first,
+                // followed by every other index in ascending order.
+                let first = map[at(l - 1, 0)] as usize;
+                let pos = if c == first {
+                    0
+                } else {
+                    c + usize::from(c < first)
+                };
+                cb[0][pos]
             }
         };
         // flag 2: copy the previous line.
@@ -514,14 +548,14 @@ fn build_map(
             let j = dist + lambda * r;
             if j < best.0 {
                 best = (j, dist, r, 1);
-                line.fill(c as u8);
+                single = c as u8;
             }
         }
         // flag 0: greedy per-pixel indices.
         let (mut dist0, mut r0) = (0f32, rb[0]);
         for a in 0..len {
             let p = at(l, a);
-            let (y, x) = (p / w, p % w);
+            let (y, x) = if transposed { (a, l) } else { (l, a) };
             let mut bc = (f32::INFINITY, 0usize, 0f32, 0f32);
             if l == 0 && a == 0 {
                 for c in 0..n {
@@ -532,7 +566,18 @@ fn build_map(
                     }
                 }
             } else {
-                let (ctx, order) = color_ctx(&map, w, y, x, n);
+                let (ctx, order) = if y == 0 || x == 0 {
+                    // Repeat the single neighbor to obtain the same order,
+                    // keeping the edge context (0).
+                    let v = map[if y == 0 { p - 1 } else { p - w }] as usize;
+                    (0, &b.neighbors[(v << 6) | (v << 3) | v].order)
+                } else {
+                    let key = (map[p - 1] as usize) << 6
+                        | (map[p - w] as usize) << 3
+                        | map[p - w - 1] as usize;
+                    let entry = &b.neighbors[key];
+                    (entry.ctx as usize, &entry.order)
+                };
                 for (pos, &c) in order[..n].iter().enumerate() {
                     let (dd, r) = (d(p, c as usize), cb[ctx][pos]);
                     let j = dd + lambda * r;
@@ -544,14 +589,18 @@ fn build_map(
             map[p] = bc.1 as u8;
             dist0 += bc.2;
             r0 += bc.3;
+            // Both sums can only grow. A tie keeps the earlier flag,
+            // which overwrites this entire line before any neighbor reads it.
+            if lambda >= 0.0 && dist0 + lambda * r0 >= best.0 {
+                break;
+            }
         }
         if dist0 + lambda * r0 < best.0 {
             best = (dist0 + lambda * r0, dist0, r0, 0);
         } else {
             for a in 0..len {
-                // `line` still holds the flag-1 winner's index.
                 map[at(l, a)] = if best.3 == 1 {
-                    line[a]
+                    single
                 } else {
                     map[at(l - 1, a)]
                 };
@@ -568,8 +617,38 @@ fn build_map(
     Some((map, flags, sse, nbits))
 }
 
+const MAX_BINS: usize = 32;
+
+/// Count at most 32 distinct rounded samples. Sort only the occupied bins
+/// and reject other blocks as soon as the 33rd value appears. The moments
+/// are integral and exact in f64 for all supported depths and block sizes.
+fn histogram<const N: usize>(
+    src: &[f32],
+    maxv: f32,
+    hist: &mut [(f64, f64, f64); MAX_BINS],
+) -> Option<usize> {
+    let mut counts = [0u16; N];
+    let mut values = [0u16; MAX_BINS];
+    let mut n = 0;
+    for &sample in src {
+        let v = sample.round().clamp(0.0, maxv) as usize;
+        if counts[v] == 0 {
+            *values.get_mut(n)? = v as u16;
+            n += 1;
+        }
+        counts[v] += 1;
+    }
+    values[..n].sort_unstable();
+    for (bin, &v) in hist.iter_mut().zip(&values[..n]) {
+        let w = counts[v as usize] as f64;
+        let f = v as f64;
+        *bin = (w, w * f, w * f * f);
+    }
+    Some(n)
+}
+
 /// The RD-best palette for a `w` x `h` luma source block (row-major), or None for
-/// a flat block or one with more than 64 distinct values (as aom: such blocks
+/// a flat block or one with more than 32 distinct values (as aom: such blocks
 /// are natural texture, never palette winners). `lambda` is in pixel-SSE per bit,
 /// the leaf RD's units.
 pub(crate) fn search(src: &[f32], w: usize, h: usize, bd: u32, lambda: f32) -> Option<Palette> {
@@ -579,31 +658,12 @@ pub(crate) fn search(src: &[f32], w: usize, h: usize, bd: u32, lambda: f32) -> O
         return None;
     }
     let maxv = ((1u32 << bd) - 1) as f64;
-    let mut vals_buf = [0u16; 64 * 64];
-    let vals = &mut vals_buf[..src.len()];
-    for (d, &v) in vals.iter_mut().zip(src) {
-        *d = v.round().clamp(0.0, maxv as f32) as u16;
-    }
-    vals.sort_unstable();
-    // Weighted histogram of the distinct values.
-    let mut hist_buf = [(0f64, 0f64, 0f64); 64];
-    let mut nh = 0usize;
-    let pald = 32;
-    let mut cur = u16::MAX;
-    for &v in vals.iter() {
-        let f = v as f64;
-        if v != cur || nh == 0 {
-            if nh == pald {
-                return None;
-            }
-            nh += 1;
-            cur = v;
-        }
-        let e = &mut hist_buf[nh - 1];
-        e.0 += 1.0;
-        e.1 += f;
-        e.2 += f * f;
-    }
+    let mut hist_buf = [(0f64, 0f64, 0f64); MAX_BINS];
+    let nh = match bd {
+        8 => histogram::<256>(src, maxv as f32, &mut hist_buf),
+        10 => histogram::<1024>(src, maxv as f32, &mut hist_buf),
+        _ => histogram::<4096>(src, maxv as f32, &mut hist_buf),
+    }?;
     let hist = &hist_buf[..nh];
     if hist.len() < 2 {
         return None;
@@ -677,6 +737,35 @@ pub(crate) fn search(src: &[f32], w: usize, h: usize, bd: u32, lambda: f32) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_order_matches_each_palette_size() {
+        for n in 2..=MAX_COLORS {
+            for l in 0..n {
+                for t in 0..n {
+                    for d in 0..n {
+                        let entry = &bits().neighbors[(l << 6) | (t << 3) | d];
+                        let map = [d as u8, t as u8, l as u8, 0];
+                        let (ctx, order) = color_ctx(&map, 2, 1, 1, n);
+                        assert_eq!(entry.ctx as usize, ctx);
+                        assert_eq!(&entry.order[..n], &order[..n]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn histogram_keeps_exactly_32_bins() {
+        let mut hist = [(0.0, 0.0, 0.0); MAX_BINS];
+        let mut samples: Vec<_> = (0..32).rev().map(|v| v as f32 + 0.5).collect();
+        samples.push(1.0);
+        assert_eq!(histogram::<256>(&samples, 255.0, &mut hist), Some(32));
+        assert_eq!(hist[0], (2.0, 2.0, 2.0));
+        assert_eq!(hist[31], (1.0, 32.0, 1024.0));
+        samples.push(0.0);
+        assert_eq!(histogram::<256>(&samples, 255.0, &mut hist), None);
+    }
 
     #[test]
     fn dp_centers_split_two_levels() {

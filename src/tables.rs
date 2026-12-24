@@ -363,13 +363,7 @@ pub(crate) static LO_CTX_OFF: [[u32; 5]; 5] = [
 /// used by the neighbor-context model: `m*0x41` for m<=2, else `min(m,15)+0xC0`.
 #[inline]
 pub(crate) fn level_byte(m: u32) -> u8 {
-    if m == 0 {
-        0
-    } else if m <= 2 {
-        (m * 0x41) as u8
-    } else {
-        (m.min(15) + (3 << 6)) as u8
-    }
+    ((m.min(3) << 6) + m.min(15)) as u8
 }
 
 pub(crate) const EOB_BITW: u32 = 10;

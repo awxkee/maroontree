@@ -241,118 +241,93 @@ fn clip_pixel_highbd(v: i32, bd: i32) -> i32 {
     v.clamp(0, m)
 }
 
-/// avm `CFL_BUF_LINE`; the MHCCP reference buffers use a stride of
-/// `CFL_BUF_LINE * 2`.
-pub(crate) const CFL_BUF_LINE: usize = 128;
-/// avm reference-buffer stride (`ref_stride` / `output_stride`).
-pub(crate) const MHCCP_REF_STRIDE: usize = CFL_BUF_LINE * 2;
 /// avm `LINE_NUM`.
 pub(crate) const LINE_NUM: usize = 1;
 
+/// All MHCCP consumers use Q0 luma. Keep just the actual reference rectangle,
+/// with one contiguous row of `ref_width` samples per scanline.
 pub(crate) struct MhccpRefBuf {
     pub(crate) data: Vec<i32>,
     pub(crate) ref_width: usize,
     pub(crate) ref_height: usize,
     pub(crate) above_lines: usize,
     pub(crate) left_lines: usize,
-    /// tx (block) width/height in chroma samples.
     pub(crate) width: usize,
     pub(crate) height: usize,
-    pub(crate) is_top_sb_boundary: bool,
 }
 
 impl MhccpRefBuf {
-    pub(crate) fn new(
-        ref_width: usize,
-        ref_height: usize,
-        above_lines: usize,
-        left_lines: usize,
-        width: usize,
-        height: usize,
-        is_top_sb_boundary: bool,
-    ) -> Self {
-        Self {
-            data: vec![0i32; ref_height * MHCCP_REF_STRIDE],
-            ref_width,
-            ref_height,
-            above_lines,
-            left_lines,
-            width,
-            height,
-            is_top_sb_boundary,
-        }
-    }
-    #[inline(always)]
-    pub(crate) fn set(&mut self, x: usize, y: usize, v: i32) {
-        self.data[y * MHCCP_REF_STRIDE + x] = v;
+    /// Interior of the L-shaped reference border, in AVM regression order.
+    pub(crate) fn fit_positions(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        (1..self.ref_height.saturating_sub(1)).flat_map(move |j| {
+            let end = self.ref_width.saturating_sub(1);
+            let end = if j < self.above_lines {
+                end
+            } else {
+                self.left_lines.min(end)
+            };
+            (1..end).map(move |i| (i, j))
+        })
     }
 }
 
-/// Derive MHCCP parameters for one plane and filter direction, reading the
-/// AVM-layout luma (`l`, Q3) and chroma (`c`, Q0) reference buffers. Verbatim
-/// port of `av2_mhccp_derive_multi_param_hv_c`.
+/// Fit all three directions over the same border. Only the first predictor
+/// (center, top or left) changes. Accumulate its row of A^T A and both A^T y
+/// terms per direction, sharing the nonlinear and constant terms.
 pub(crate) fn derive_params(
     l: &MhccpRefBuf,
-    c: &MhccpRefBuf,
-    dir: u8,
     bd: i32,
-) -> [i32; MHCCP_NUM_PARAMS] {
+    mut chroma: impl FnMut(usize, usize) -> [i32; 2],
+) -> [[[i32; MHCCP_NUM_PARAMS]; 2]; MHCCP_MODE_NUM] {
     let mid = 1 << (bd - 1);
-    let above_lines = l.above_lines as i32;
-    let left_lines = l.left_lines as i32;
-    let ref_width = l.ref_width as i32;
-    let ref_height = l.ref_height as i32;
-    let ref_stride = MHCCP_REF_STRIDE as i32;
-
-    // Normal equations (A^T A, A^T y) accumulated row by row over the reference
-    // samples, in the reference order.
-    let mut ata = [[0i32; MHCCP_NUM_PARAMS]; MHCCP_NUM_PARAMS];
-    let mut ty = [0i32; MHCCP_NUM_PARAMS];
-    let mut count = 0usize;
-
-    if above_lines != 0 || left_lines != 0 {
-        let ld = &l.data;
-        let cd = &c.data;
-        for j in 1..ref_height - 1 {
-            for i in 1..ref_width - 1 {
-                if i >= left_lines && j >= above_lines {
-                    continue;
-                }
-                let mut ref_h_offset = 0i32;
-                if l.is_top_sb_boundary && above_lines == (LINE_NUM as i32 + 1) && j < above_lines {
-                    ref_h_offset = above_lines - 1 - j;
-                }
-                let idx = |ii: i32, jj: i32| -> usize { (ii + jj * ref_stride) as usize };
-                let center = ld[idx(i, j + ref_h_offset)] >> 3;
-                let a0 = match dir {
-                    1 => ld[idx(i, j + ref_h_offset - 1)] >> 3, // T
-                    2 => ld[idx(i - 1, j + ref_h_offset)] >> 3, // L
-                    _ => center,                                // C
-                };
-                let a = [
-                    (a0 as i16) as i32,
-                    (non_linear(center, mid, bd) as i16) as i32,
-                    (mid as i16) as i32,
-                ];
-                let ycb = cd[idx(i, j + ref_h_offset)];
-                for c0 in 0..MHCCP_NUM_PARAMS {
-                    for c1 in c0..MHCCP_NUM_PARAMS {
-                        ata[c0][c1] += a[c0] * a[c1];
-                    }
-                    ty[c0] += a[c0] * ycb;
-                }
-                count += 1;
-            }
+    let m = mid as i16 as i32;
+    let mut first_rows = [[0i32; 5]; MHCCP_MODE_NUM];
+    let (mut bb, mut bm, mut mm) = (0, 0, 0);
+    let (mut bu, mut bv, mut mu, mut mv) = (0, 0, 0, 0);
+    let mut count = 0;
+    for (i, j) in l.fit_positions() {
+        let pos = j * l.ref_width + i;
+        let center = l.data[pos];
+        let taps = [center, l.data[pos - l.ref_width], l.data[pos - 1]];
+        let b = non_linear(center, mid, bd) as i16 as i32;
+        let [u, v] = chroma(i, j);
+        for (row, tap) in first_rows.iter_mut().zip(taps) {
+            let a = tap as i16 as i32;
+            row[0] += a * a;
+            row[1] += a * b;
+            row[2] += a * m;
+            row[3] += a * u;
+            row[4] += a * v;
         }
+        bb += b * b;
+        bm += b * m;
+        mm += m * m;
+        bu += b * u;
+        bv += b * v;
+        mu += m * u;
+        mv += m * v;
+        count += 1;
     }
-
     if count == 0 {
         let mut out = [0i32; MHCCP_NUM_PARAMS];
         out[MHCCP_NUM_PARAMS - 1] = 1 << MHCCP_DECIM_BITS;
-        return out;
+        return [[out; 2]; MHCCP_MODE_NUM];
     }
 
-    let matrix_shift = (MHCCP_DECIM_BITS + 6) - 2 * bd - ceil_log2(count as i32);
+    let matrix_shift = (MHCCP_DECIM_BITS + 6) - 2 * bd - ceil_log2(count);
+    first_rows.map(|[aa, ab, am, au, av]| {
+        let ata = [[aa, ab, am], [0, bb, bm], [0, 0, mm]];
+        let ty = [[au, bu, mu], [av, bv, mv]];
+        solve_params(ata, ty, bd, matrix_shift)
+    })
+}
+
+fn solve_params(
+    mut ata: [[i32; MHCCP_NUM_PARAMS]; MHCCP_NUM_PARAMS],
+    mut ty: [[i32; MHCCP_NUM_PARAMS]; 2],
+    bd: i32,
+    matrix_shift: i32,
+) -> [[i32; MHCCP_NUM_PARAMS]; 2] {
     if matrix_shift > 0 {
         #[allow(clippy::needless_range_loop)]
         for c0 in 0..MHCCP_NUM_PARAMS {
@@ -361,7 +336,7 @@ pub(crate) fn derive_params(
                 ata[c0][c1] <<= matrix_shift;
             }
         }
-        for t in ty.iter_mut() {
+        for t in ty.iter_mut().flatten() {
             *t <<= matrix_shift;
         }
     } else if matrix_shift < 0 {
@@ -372,75 +347,85 @@ pub(crate) fn derive_params(
                 ata[c0][c1] >>= ms;
             }
         }
-        for t in ty.iter_mut() {
+        for t in ty.iter_mut().flatten() {
             *t >>= ms;
         }
     }
 
-    let mut out = [0i32; MHCCP_NUM_PARAMS];
-    gauss_elimination(&ata, &ty, bd, &mut out);
-    out
+    ty.map(|rhs| {
+        let mut out = [0i32; MHCCP_NUM_PARAMS];
+        gauss_elimination(&ata, &rhs, bd, &mut out);
+        out
+    })
 }
 
-/// Predict a `width x height` chroma block from the AVM-layout luma reference
-/// buffer `l` using solved `params` and filter direction `dir`. Verbatim port of
-/// `mhccp_predict_hv_hbd_c`: prediction reads the in-block luma at buffer offset
-/// `(left_lines, above_lines)`, with `input[i - stride]` (above) and
-/// `input[i - 1]` (left) taps. `have_top`/`have_left` govern edge replication.
+/// Shift-free product for a nonnegative sample within `mul_fixed32_fits(a)`.
+/// For negative products subtract one from the rounding bias so ties round
+/// away from zero. If b is zero either bias still yields zero.
+#[inline(always)]
+fn rounded_product(a: i32, b: i32) -> i32 {
+    (a * b + (1 << (MHCCP_DECIM_BITS - 1)) + (a >> 31)) >> MHCCP_DECIM_BITS
+}
+
+/// AVM `mhccp_predict_hv_hbd_c`. Select the horizontal or vertical neighbor
+/// once per row and use contiguous slices for both prediction terms.
 pub(crate) fn predict_block(
     l: &MhccpRefBuf,
     params: &[i32; MHCCP_NUM_PARAMS],
     dir: u8,
-    have_top: bool,
-    have_left: bool,
     bd: i32,
     out: &mut [i32],
 ) {
     let mid = 1 << (bd - 1);
-    let width = l.width;
-    let height = l.height;
-    let stride = MHCCP_REF_STRIDE as i32;
-    // Base offset of the block top-left inside the reference buffer.
-    let base = l.left_lines as i32 + l.above_lines as i32 * stride;
-    let get = |off: i32| -> i32 { l.data[off as usize] };
-    // `convolve` term by term: the third term (the `mid` bias) is per block; the
-    // first two use the shift-free form of `mul_fixed32_adapt` whenever the
-    // operands fit 29 bits together (same result, see `mul_fixed32_fits`).
-    let bias = mul_fixed32_adapt(params[2], mid, MHCCP_DECIM_BITS);
-    let (lim0, lim1) = (mul_fixed32_fits(params[0]), mul_fixed32_fits(params[1]));
-    let term = |a: i32, b: i32, lim: u32| -> i32 {
-        if b >= 0 && (b as u32) < lim {
-            let r =
-                (a.unsigned_abs() * b as u32 + (1 << (MHCCP_DECIM_BITS - 1))) >> MHCCP_DECIM_BITS;
-            if a < 0 { -(r as i32) } else { r as i32 }
+    let [a, b, c] = *params;
+    let bias = mul_fixed32_adapt(c, mid, MHCCP_DECIM_BITS);
+    let (lim0, lim1) = (mul_fixed32_fits(a), mul_fixed32_fits(b));
+    // Both the reconstructed luma and its rounded square are in [0, 2^bd).
+    // When both products fit for the entire range the hot loop has no
+    // sample-dependent branches, allowing vectorization across columns.
+    let all_fit = lim0.min(lim1) >= 1 << bd;
+    let term = |p: i32, v: i32, lim: u32| {
+        if (v as u32) < lim {
+            rounded_product(p, v)
         } else {
-            mul_fixed32_adapt(a, b, MHCCP_DECIM_BITS)
+            mul_fixed32_adapt(p, v, MHCCP_DECIM_BITS)
         }
     };
-    for j in 0..height as i32 {
-        for i in 0..width as i32 {
-            let p = base + i + j * stride;
-            let center = get(p) >> 3;
-            let a = if j - 1 < 0 && !have_top {
-                get(p)
-            } else {
-                get(p - stride)
-            } >> 3;
-            let c = if i - 1 < 0 && !have_left {
-                get(p)
-            } else {
-                get(p - 1)
-            } >> 3;
-            let v0 = match dir {
-                1 => a,
-                2 => c,
-                _ => center,
-            };
-            let sum = term(params[0], v0, lim0)
-                + term(params[1], non_linear(center, mid, bd), lim1)
-                + bias;
-            out[(j as usize) * width + i as usize] =
-                clip_pixel_highbd(sum.clamp(i16::MIN as i32, i16::MAX as i32), bd);
+    let scalar = |center: i32, tap: i32| {
+        let sum = term(a, tap, lim0) + term(b, non_linear(center, mid, bd), lim1) + bias;
+        clip_pixel_highbd(sum.clamp(i16::MIN as i32, i16::MAX as i32), bd)
+    };
+    for (j, row) in out[..l.width * l.height]
+        .chunks_exact_mut(l.width)
+        .enumerate()
+    {
+        let y = l.above_lines + j;
+        let start = y * l.ref_width + l.left_lines;
+        let first = if dir == 2 && l.left_lines == 0 {
+            row[0] = scalar(l.data[start], l.data[start]);
+            1
+        } else {
+            0
+        };
+        let tap = match dir {
+            1 if y != 0 => start + first - l.ref_width,
+            2 => start + first - 1,
+            _ => start + first,
+        };
+        let centers = &l.data[start + first..start + l.width];
+        let taps = &l.data[tap..tap + centers.len()];
+        let pixels = row[first..].iter_mut().zip(centers).zip(taps);
+        if all_fit {
+            for ((dst, &center), &tap) in pixels {
+                let sum = rounded_product(a, tap)
+                    + rounded_product(b, non_linear(center, mid, bd))
+                    + bias;
+                *dst = clip_pixel_highbd(sum.clamp(i16::MIN as i32, i16::MAX as i32), bd);
+            }
+        } else {
+            for ((dst, &center), &tap) in pixels {
+                *dst = scalar(center, tap);
+            }
         }
     }
 }
@@ -478,9 +463,7 @@ mod tests {
                 continue;
             }
             let b = next(lim as u64) as i32;
-            let r =
-                (a.unsigned_abs() * b as u32 + (1 << (MHCCP_DECIM_BITS - 1))) >> MHCCP_DECIM_BITS;
-            let fast = if a < 0 { -(r as i32) } else { r as i32 };
+            let fast = rounded_product(a, b);
             assert_eq!(
                 fast,
                 mul_fixed32_adapt(a, b, MHCCP_DECIM_BITS),
@@ -498,6 +481,47 @@ mod tests {
         fn next10(&mut self) -> i32 {
             self.0 = self.0.wrapping_mul(1103515245).wrapping_add(12345);
             ((self.0 >> 16) & 0x3ff) as i32
+        }
+    }
+
+    #[test]
+    fn predict_rows_match_adaptive_convolution() {
+        let mut rng = Rng(0x1234567);
+        for bd in [8, 10, 12] {
+            let mid = 1 << (bd - 1);
+            for (above_lines, left_lines) in [(0, 2), (2, 0), (2, 2)] {
+                let mut l = MhccpRefBuf {
+                    data: vec![0; 24 * 12],
+                    ref_width: 24,
+                    ref_height: 12,
+                    above_lines,
+                    left_lines,
+                    width: 16,
+                    height: 8,
+                };
+                for v in &mut l.data {
+                    *v = ((rng.next10() << 2) | 3) >> (12 - bd);
+                }
+                for dir in 0..3 {
+                    // Exercise the shift-free and adaptive paths, including negative ties.
+                    for params in [[-32768, 65536, 32768], [450001, -528000, 70000]] {
+                        let mut out = [0; 16 * 8];
+                        predict_block(&l, &params, dir, bd, &mut out);
+                        for (k, &actual) in out.iter().enumerate() {
+                            let x = k % l.width + left_lines;
+                            let y = k / l.width + above_lines;
+                            let p = y * l.ref_width + x;
+                            let tap = match dir {
+                                1 if y > 0 => l.data[p - l.ref_width],
+                                2 if x > 0 => l.data[p - 1],
+                                _ => l.data[p],
+                            };
+                            let v = [tap, non_linear(l.data[p], mid, bd), mid];
+                            assert_eq!(actual, clip_pixel_highbd(convolve(&params, &v), bd));
+                        }
+                    }
+                }
+            }
         }
     }
 

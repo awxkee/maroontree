@@ -83,12 +83,8 @@ pub(crate) struct Whole64Decision {
     pub mode_idx: usize,
     pub angle_delta: i8,
     pub chroma: WholeChroma,
-    /// The winner's 64×64 reconstruction (luma, u, v), captured at decide time so
-    /// replay can `put_block` it directly instead of re-running predict+itx+add.
-    /// Row-major 64×64. Feeds neighboring blocks' prediction in replay.
+    /// Row-major 64×64 luma reconstruction. Replay regenerates chroma.
     pub recon_y: Vec<f32>,
-    pub recon_u: Vec<f32>,
-    pub recon_v: Vec<f32>,
 }
 
 /// One winning luma leaf in the split/native `ops` walk. An SB on that path

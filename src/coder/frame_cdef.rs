@@ -35,8 +35,8 @@ fn cdef_damping(base_q_idx: u8) -> u8 {
     3 + ((base_q_idx as u32) / 64).min(3) as u8
 }
 
-/// Frame CDEF decision: header params plus, when `params.bits == 1`, the
-/// per-64x64-unit on/off grid (frame unit raster order; 1 = index 1 = filtered).
+/// Frame CDEF decision: header params and, when `params.bits > 0`, a grid
+/// of strength indices in 64x64 unit raster order.
 /// Units whose 8x8 blocks are all skip carry no `cdef_idx` and are never
 /// filtered; their grid entry stays 0.
 pub(crate) struct CdefFrameDecision {
@@ -45,18 +45,48 @@ pub(crate) struct CdefFrameDecision {
     pub(crate) unit_cols: usize,
 }
 
+/// Suppress ringing around sharp contours with a single frame strength.
+/// Increase the primary filter as quantization gets coarser, keeping the
+/// cross-direction filter weak to preserve thin lines.
+/// These bands were selected by decoded SSIMULACRA2 on 4:2:0 and 4:4:4 art.
+fn edge_cdef(q: u8, w: usize, chroma: Chroma) -> Option<CdefFrameDecision> {
+    let strength = match q {
+        0..=15 => return None,
+        16..=24 => (1, 1, 1, 1),
+        25..=39 => (2, 1, 1, 1),
+        40..=59 => (4, 2, 2, 1),
+        60..=95 => (8, 2, 6, 2),
+        // Keep the first deblock level above the search cutoff unchanged.
+        // Switching chroma strength at the same time can invert the SS2
+        // ordering across the transition to searched CDEF.
+        96..=103 => (15, 2, 12, 2),
+        // At coarse quantization, filter full-resolution color contours as
+        // strongly as luma. A 4:2:0 tap spans twice the distance, so halve
+        // both chroma strengths to avoid spreading color across thin lines.
+        _ if chroma == Chroma::I420 => (15, 2, 7, 1),
+        _ => (15, 2, 15, 2),
+    };
+    Some(CdefFrameDecision {
+        params: crate::obu::CdefParams {
+            bits: 0,
+            damping: cdef_damping(q),
+            strengths: vec![strength],
+        },
+        grid: Vec::new(),
+        unit_cols: w.div_ceil(64),
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn frame_cdef(
     dsp: &crate::cdef::CdefDispatch,
     rd: &crate::rd_sse::RdDispatch,
     recon: &mut [Vec<u16>; 3],
     src: &[Vec<u16>; 3],
-    skip8: &[bool],
-    sb8w: usize,
+    lskip: &[bool],
     w8: usize,
     h8: usize,
     cw8: usize,
-    ch8: usize,
     disp_w: usize,
     disp_h: usize,
     sub_x: usize,
@@ -65,6 +95,7 @@ fn frame_cdef(
     base_q_idx: u8,
     bd: u8,
     speed: Speed,
+    wiener_on: bool,
     pool: &Pool,
 ) -> Option<CdefFrameDecision> {
     use crate::cdef;
@@ -75,15 +106,34 @@ fn frame_cdef(
     // mi-aligned (coded) area — CDEF taps see the coded padding columns/rows as
     // ordinary neighbors, and only samples beyond the mi extent are
     // CDEF_VERY_LARGE (handled by the stride bounds in `sample`). The padding is
-    // never deblocked (see `filter_plane`'s visible clip), so the snapshot below
+    // never deblocked (see `filter_plane`'s visible clip), so the reconstruction
     // matches the decoder's pre-CDEF frame everywhere. Distortion, however, is
     // measured over the VISIBLE window only — invisible pixels must not drive
     // the decision.
     let (cw_vis, ch_vis) = (disp_w.div_ceil(1 << sub_x), disp_h.div_ceil(1 << sub_y));
-    let snap_y = recon[0].clone();
 
+    // The stitched skip map and the CDEF direction map have identical strides.
     let nbx = w8.div_ceil(8);
     let nby = h8.div_ceil(8);
+    debug_assert_eq!(lskip.len(), nbx * nby);
+    // 64x64 CDEF unit grid; a unit is "signaled" (carries a cdef_idx literal)
+    // iff it contains at least one non-skip 8x8.
+    let uc = w8.div_ceil(64);
+    let ur = h8.div_ceil(64);
+    let n_units = uc * ur;
+    let mut signaled = vec![false; n_units];
+    for by in 0..nby {
+        for bx in 0..nbx {
+            if !lskip[by * nbx + bx] {
+                signaled[(by / 8) * uc + bx / 8] = true;
+            }
+        }
+    }
+    let n_sig = signaled.iter().filter(|&&s| s).count();
+    if n_sig == 0 {
+        return None;
+    }
+
     let mut ldirs = vec![0usize; nbx * nby];
     let mut lvars = vec![0i32; nbx * nby];
     {
@@ -101,41 +151,14 @@ fn frame_cdef(
             .collect();
         pool.for_each(pool.width(), items, |(by, (drow, vrow))| {
             for bx in 0..nbx {
-                if bx * 8 < w8 && by * 8 < h8 {
+                // Skipped blocks contribute no luma or chroma distortion.
+                if !lskip[by * nbx + bx] {
                     let (d, v) = dsp.direction(luma, w8, bx * 8, by * 8, bd);
                     drow[bx] = d;
                     vrow[bx] = v;
                 }
             }
         });
-    }
-
-    // Per-8x8 luma skip map: CDEF is NOT applied to skip blocks (the decoder
-    // leaves them untouched), so the encoder must mirror that exactly. `skip8`
-    // is already a per-8x8 frame map.
-    let lskip: Vec<bool> = (0..nbx * nby)
-        .map(|i| {
-            let (bx, by) = (i % nbx, i / nbx);
-            skip8.get(by * sb8w + bx).copied().unwrap_or(true)
-        })
-        .collect();
-
-    // 64x64 CDEF unit grid; a unit is "signaled" (carries a cdef_idx literal)
-    // iff it contains at least one non-skip 8x8.
-    let uc = w8.div_ceil(64);
-    let ur = h8.div_ceil(64);
-    let n_units = uc * ur;
-    let mut signaled = vec![false; n_units];
-    for by in 0..nby {
-        for bx in 0..nbx {
-            if !lskip[by * nbx + bx] {
-                signaled[(by / 8) * uc + bx / 8] = true;
-            }
-        }
-    }
-    let n_sig = signaled.iter().filter(|&&s| s).count();
-    if n_sig == 0 {
-        return None;
     }
 
     // Decision knobs:
@@ -179,13 +202,13 @@ fn frame_cdef(
     let n_trusted = trusted.iter().filter(|&&t| t).count();
 
     // ---- Candidate strengths ------------------------------------------------
-    // Slow: two-stage full search — all 15 primary-only strengths, then the
-    // top-K primaries crossed with every secondary (libaom pickcdef coverage).
+    // Slow: two-stage search over primaries, then profitable primaries
+    // crossed with the secondary strengths.
     // Fast: the small legacy set. Index 0 is always (0,0) = unfiltered.
     // Every candidate strength pair is filtered in one pass over the frame;
     // the staged search below only reads these tables.
     let luma_all = cdef_luma_unit_dists_all(
-        dsp, rd, &snap_y, &src[0], w8, h8, disp_w, disp_h, &ldirs, &lvars, &lskip, nbx, uc,
+        dsp, rd, &recon[0], &src[0], w8, h8, disp_w, disp_h, &ldirs, &lvars, lskip, nbx, uc,
         damping, bd, metric, pool,
     );
     let luma_tab = |pri: i32, sec: i32| -> Vec<i64> {
@@ -263,11 +286,6 @@ fn frame_cdef(
         [0, 1, 2, 3, 4, 5, 6, 7] // 4:2:0 / 4:4:4 (identity)
     };
     let chroma_damping = damping - 1;
-    let snap_uv: [Vec<u16>; 2] = if mono {
-        [Vec::new(), Vec::new()]
-    } else {
-        [recon[1].clone(), recon[2].clone()]
-    };
     // Chroma candidate space: (0,0) plus the same list as luma (its tables are
     // cheap relative to luma). Monochrome keeps only (0,0).
     let (c_cands, lc): (Vec<(i32, i32)>, Vec<Vec<i64>>) = if mono {
@@ -277,14 +295,14 @@ fn frame_cdef(
             cdef_chroma_unit_sse_all(
                 dsp,
                 rd,
-                &snap_uv[pl],
-                &src[1 + pl],
+                &recon[pl],
+                &src[pl],
                 cw8,
                 cw_vis,
                 ch_vis,
                 &ldirs,
                 &uv_dir,
-                &lskip,
+                lskip,
                 nbx,
                 nby,
                 uc,
@@ -296,7 +314,7 @@ fn frame_cdef(
                 pool,
             )
         };
-        let (u_all, v_all) = (plane_all(0), plane_all(1));
+        let (u_all, v_all) = (plane_all(1), plane_all(2));
         let tabs: Vec<Vec<i64>> = cands
             .iter()
             .map(|&(pri, sec)| {
@@ -494,7 +512,7 @@ fn frame_cdef(
         &entries[..nb]
     };
     let grid: Vec<u8> = if bits == 0 {
-        vec![0; n_units]
+        Vec::new()
     } else {
         assign(set).0
     };
@@ -507,75 +525,45 @@ fn frame_cdef(
             (yp as u8, ys as u8, up as u8, us as u8)
         })
         .collect();
-    // Per-unit effective strengths for the apply pass (constant for bits == 0;
-    // all-skip units never filter regardless).
-    let unit_y: Vec<(i32, i32)> = (0..n_units)
-        .map(|u| {
-            let (yp, ys, _, _) = strengths[grid[u] as usize];
-            (yp as i32, ys as i32)
-        })
-        .collect();
-    let unit_uv: Vec<(i32, i32)> = (0..n_units)
-        .map(|u| {
-            let (_, _, up, us) = strengths[grid[u] as usize];
-            (up as i32, us as i32)
-        })
-        .collect();
-
-    let decision = CdefFrameDecision {
-        params: crate::obu::CdefParams {
-            bits,
-            damping: signaled_damping as u8,
-            strengths,
-        },
-        grid: if bits > 0 { grid } else { Vec::new() },
-        unit_cols: uc,
-    };
-
-    // Apply the decision to the reconstruction, reading every tap from the
-    // pre-CDEF snapshot exactly as the decoder does.
-    if unit_y.iter().any(|&(p, s)| p != 0 || s != 0) {
-        apply_cdef_plane(
-            &mut recon[0],
-            &snap_y,
-            w8,
-            h8,
-            &ldirs,
-            &lvars,
-            &lskip,
-            nbx,
-            uc,
-            &unit_y,
-            damping,
-            bd,
-            pool,
-        );
-    }
-    if !mono && unit_uv.iter().any(|&(p, s)| p != 0 || s != 0) {
-        for plane in 1..3 {
-            apply_cdef_chroma(
-                &mut recon[plane],
-                &snap_uv[plane - 1],
-                cw8,
-                ch8,
+    // Only the luma Wiener search consumes filtered reconstruction. Filter
+    // from an immutable snapshot when it needs one. The bitstream always
+    // carries both planes' chosen strengths independently of this pass.
+    if wiener_on {
+        let unit_y: Vec<(i32, i32)> = (0..n_units)
+            .map(|u| {
+                let idx = if bits == 0 { 0 } else { grid[u] as usize };
+                let (yp, ys, _, _) = strengths[idx];
+                (yp as i32, ys as i32)
+            })
+            .collect();
+        if unit_y.iter().any(|&(p, s)| p != 0 || s != 0) {
+            let snap_y = recon[0].clone();
+            apply_cdef_plane(
+                &mut recon[0],
+                &snap_y,
+                w8,
                 &ldirs,
-                &uv_dir,
-                skip8,
-                sb8w,
+                &lvars,
+                lskip,
                 nbx,
-                nby,
-                sub_x,
-                sub_y,
                 uc,
-                &unit_uv,
-                chroma_damping,
+                &unit_y,
+                damping,
                 bd,
                 pool,
             );
         }
     }
 
-    Some(decision)
+    Some(CdefFrameDecision {
+        params: crate::obu::CdefParams {
+            bits,
+            damping: signaled_damping as u8,
+            strengths,
+        },
+        grid,
+        unit_cols: uc,
+    })
 }
 
 #[cfg(test)]
@@ -989,16 +977,13 @@ fn cdef_chroma_unit_sse(
     out
 }
 
-/// Apply the luma CDEF strength to a whole plane in place, reading from the
-/// MARKED pre-CDEF snapshot (out-of-frame samples = `CDEF_VERY_LARGE`) so every
-/// 8x8 filters the same source pixels the decoder does. With a per-unit `grid`
-/// (`cdef_bits = 1`), only 8x8s inside on-units are filtered.
+/// Reconstruct the filtered luma for Wiener search, reading every tap from
+/// the deblocked plane so neighboring blocks see the same samples as the decoder.
 #[allow(clippy::too_many_arguments)]
 fn apply_cdef_plane(
     plane: &mut [u16],
     snapshot: &[u16],
     w: usize,
-    _h: usize,
     dirs: &[usize],
     vars: &[i32],
     skip: &[bool],
@@ -1045,76 +1030,6 @@ fn apply_cdef_plane(
                 8,
                 8,
                 apri,
-                sec << (bd - 8),
-                dir,
-                damping,
-                bd,
-            );
-        }
-    });
-}
-
-#[allow(clippy::too_many_arguments)]
-fn apply_cdef_chroma(
-    plane: &mut [u16],
-    snapshot: &[u16],
-    cw: usize,
-    ch: usize,
-    ldirs: &[usize],
-    uv_dir: &[usize; 8],
-    skip8: &[bool],
-    sb8w: usize,
-    nbx: usize,
-    nby: usize,
-    sub_x: usize,
-    sub_y: usize,
-    uc: usize,
-    unit_pri_sec: &[(i32, i32)],
-    damping: i32,
-    bd: u8,
-    pool: &Pool,
-) {
-    use crate::cdef;
-    let cbw = 8 >> sub_x; // chroma sub-block width per luma 8x8
-    let cbh = 8 >> sub_y;
-    // One band per luma block-row (cbh chroma rows): disjoint writes, shared
-    // pre-CDEF snapshot reads — identical output to the serial pass.
-    let items: Vec<(usize, &mut [u16])> = plane.chunks_mut(cbh * cw).enumerate().collect();
-    pool.for_each(pool.width(), items, |(lby, band)| {
-        if lby >= nby {
-            return;
-        }
-        let cy = (lby * 8) >> sub_y;
-        for lbx in 0..nbx {
-            // Skip if the covering luma 8x8 is a skip block.
-            if skip8.get(lby * sb8w + lbx).copied().unwrap_or(true) {
-                continue;
-            }
-            // The unit's signaled chroma strength; (0,0) units stay untouched.
-            let (pri, sec) = unit_pri_sec[(lby / 8) * uc + lbx / 8];
-            if pri == 0 && sec == 0 {
-                continue;
-            }
-            let cx = (lbx * 8) >> sub_x;
-            if cx >= cw || cy >= ch {
-                continue;
-            }
-            // Decoders force dir 0 when the signaled pri strength is 0.
-            let dir = if pri == 0 {
-                0
-            } else {
-                uv_dir[ldirs.get(lby * nbx + lbx).copied().unwrap_or(0)]
-            };
-            cdef::cdef_filter_block(
-                band,
-                cy,
-                snapshot,
-                cw,
-                cx,
-                cy,
-                cbw,
-                cbh,
-                pri << (bd - 8),
                 sec << (bd - 8),
                 dir,
                 damping,

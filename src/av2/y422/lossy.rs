@@ -873,6 +873,7 @@ impl Av2Encoder {
         };
         // Stills run the RD partition probe at every q; video keeps qidx <= 38
         // (its walk carries the inter paths).
+        let mut whole_probe = None;
         let luma_partition = if full_interior
             && self.tune.chroma_split
             && (self.base_q_idx <= 38 || self.still_rd())
@@ -887,7 +888,7 @@ impl Av2Encoder {
             if let Some(p) = replayed {
                 p
             } else {
-                let p = choose_luma_64x64_partition(
+                let (p, cached) = leaf::choose_luma_64x64_partition_cached(
                     recy,
                     &LumaSource {
                         plane: yp,
@@ -931,7 +932,9 @@ impl Av2Encoder {
                         split8_chroma_weight: 1.0,
                     },
                     None,
+                    self.still_rd() && !needs_partition,
                 );
+                whole_probe = cached;
                 if let crate::av2::replay::DecideMode::Capture(rec) = &mut decide_mode {
                     rec.push_part(p);
                 }
@@ -982,42 +985,50 @@ impl Av2Encoder {
                     }
                     (l.tus, l.mode_idx, l.adelta)
                 } else {
-                    let (tus, mode_idx, adelta, _) = encode_luma_sb(
-                        recy,
-                        &LumaSource {
-                            plane: yp,
-                            stride: pw,
-                        },
-                        &LumaFrameBlock {
-                            frame_width: width,
-                            frame_height: height,
-                            y: sb_y,
-                            x: sb_x,
-                        },
-                        &LumaQuantSpec {
-                            prune: leaf::PRUNE_PROBE,
-                            basis: &bases.luma,
-                            qstep: sb_qstep,
-                            scan: &tables::SCAN,
-                            neutral,
-                            quant_context: qc,
-                            rdoq_lambda: self.tune.rdoq_lambda,
-                            pixel_lambda: self.still_rd(),
-                            speed: self.speed,
-                            bit_depth: self.bit_depth as i32,
-                        },
-                        &LumaSbSearch {
-                            residual_scale: sb_resid_scale,
-                            allow_directional: {
-                                // Directional intra (Slow tier), whole 64x64 SBs only; partial
-                                // edge SBs use the non-directional path. predict_luma reference
-                                // availability now uses the true MI extent (decoder-matching).
-                                self.speed.try_directional()
-                                    && sb_x + 64 <= width
-                                    && sb_y + 64 <= height
+                    let (tus, mode_idx, adelta, _) = if let Some(probe) = whole_probe.filter(|_| {
+                        // The probe used the previous AQ state. Only reuse it
+                        // when this SB has the very same luma quantizer.
+                        sb_qstep == probe_qstep && sb_resid_scale.to_bits() == probe_scale.to_bits()
+                    }) {
+                        probe.apply(recy, pw, sb_y, sb_x)
+                    } else {
+                        encode_luma_sb(
+                            recy,
+                            &LumaSource {
+                                plane: yp,
+                                stride: pw,
                             },
-                        },
-                    );
+                            &LumaFrameBlock {
+                                frame_width: width,
+                                frame_height: height,
+                                y: sb_y,
+                                x: sb_x,
+                            },
+                            &LumaQuantSpec {
+                                prune: leaf::PRUNE_PROBE,
+                                basis: &bases.luma,
+                                qstep: sb_qstep,
+                                scan: &tables::SCAN,
+                                neutral,
+                                quant_context: qc,
+                                rdoq_lambda: self.tune.rdoq_lambda,
+                                pixel_lambda: self.still_rd(),
+                                speed: self.speed,
+                                bit_depth: self.bit_depth as i32,
+                            },
+                            &LumaSbSearch {
+                                residual_scale: sb_resid_scale,
+                                allow_directional: {
+                                    // Directional intra (Slow tier), whole 64x64 SBs only; partial
+                                    // edge SBs use the non-directional path. predict_luma reference
+                                    // availability now uses the true MI extent (decoder-matching).
+                                    self.speed.try_directional()
+                                        && sb_x + 64 <= width
+                                        && sb_y + 64 <= height
+                                },
+                            },
+                        )
+                    };
                     if let crate::av2::replay::DecideMode::Capture(rec) = &mut decide_mode {
                         let mut recon_y = Vec::with_capacity(64 * 64);
                         for r in 0..64 {

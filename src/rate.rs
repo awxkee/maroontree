@@ -30,15 +30,13 @@
 //! Entropy-accurate block rate for R-D decisions.
 
 use crate::coder::Cdfs;
-use crate::coeffs::get_lo_ctx_2d;
+use crate::coeffs::coef_positions;
 #[cfg(test)]
 use crate::cost::cdf_cost;
 use crate::cost::{
-    br_cum_row_with_table, cdf_cost_with_table, cost_q_table, golomb_cost, hi_tok_cost_with_table,
+    br_cum_row_with_table, cdf_cost_with_table, cost_q_table, golomb_cost, hi_tok_cost,
 };
-use crate::tables::{
-    COEFF_BASE_RANGE, LO_CTX_OFF, LO_CTX_OFF_WGH, LO_CTX_OFF_WLH, NUM_BASE_LEVELS, level_byte,
-};
+use crate::tables::{COEFF_BASE_RANGE, NUM_BASE_LEVELS, level_byte};
 
 /// Per-symbol costs of the coefficient token CDFs of one immutable decision
 /// snapshot, flattened so the rate walk indexes `[cls][plane][ctx][tok]`
@@ -50,6 +48,10 @@ use crate::tables::{
 pub(crate) struct CoefCostTables {
     /// `base_tok` costs: `[cls][plane][ctx][tok]` (ctx 0..42).
     pub(crate) bt: Box<[[[[f32; 4]; 42]; 2]; 5]>,
+    /// Terminal coefficient token costs, indexed by class, plane, position context and token.
+    pub(crate) eob_base: [[[[f32; 3]; 4]; 2]; 5],
+    /// High bit of the EOB offset, indexed by class, plane, bin and bit.
+    pub(crate) eob_hi: [[[[f32; 2]; 11]; 2]; 5],
     /// Cumulative base-range ladder costs: `[cls][plane][br ctx][total_br]`.
     pub(crate) br: Box<[[[[f32; 13]; 21]; 2]; 4]>,
 }
@@ -59,12 +61,20 @@ impl CoefCostTables {
         let table = cost_q_table();
         let mut bt = Box::new([[[[0f32; 4]; 42]; 2]; 5]);
         let mut br = Box::new([[[[0f32; 13]; 21]; 2]; 4]);
+        let mut eob_base = [[[[0.0; 3]; 4]; 2]; 5];
+        let mut eob_hi = [[[[0.0; 2]; 11]; 2]; 5];
         for cls in 0..5 {
             for pl in 0..2 {
                 for (ctx, cdf) in cdfs.base_tok[cls][pl].iter().enumerate().take(42) {
                     for (tok, slot) in bt[cls][pl][ctx].iter_mut().enumerate() {
                         *slot = cdf_cost_with_table(cdf, tok, table);
                     }
+                }
+                for (row, cdf) in eob_base[cls][pl].iter_mut().zip(&cdfs.eob_base[cls][pl]) {
+                    *row = std::array::from_fn(|tok| cdf_cost_with_table(cdf, tok, table));
+                }
+                for (row, cdf) in eob_hi[cls][pl].iter_mut().zip(&cdfs.eob_hi[cls][pl]) {
+                    *row = std::array::from_fn(|bit| cdf_cost_with_table(cdf, bit, table));
                 }
                 if cls == 4 {
                     continue; // TX_64X64 shares the class-3 br CDFs
@@ -74,7 +84,12 @@ impl CoefCostTables {
                 }
             }
         }
-        CoefCostTables { bt, br }
+        CoefCostTables {
+            bt,
+            br,
+            eob_base,
+            eob_hi,
+        }
     }
 }
 
@@ -107,30 +122,35 @@ pub(crate) struct RateCtx<'a> {
     pub(crate) skip_bits: Option<(f32, f32)>,
 }
 
-/// Scratch `levels` plane, reused across calls (this runs in every R-D
-/// comparison, so the buffer must not be reallocated per candidate).
-fn with_levels<R>(w: usize, h: usize, f: impl FnOnce(&mut [u8], &mut Vec<usize>) -> R) -> R {
+// The native-stride rate walk reads up to two columns past the
+// coefficient at rc. A maximum of 32×32 coefficients is coded.
+const LEVELS_LEN: usize = 32 * (32 + 2);
+
+#[inline]
+fn with_levels<R>(w: usize, h: usize, f: impl FnOnce(&mut [u8; LEVELS_LEN]) -> R) -> R {
     thread_local! {
-        static LEVELS: std::cell::RefCell<(Vec<u8>, Vec<usize>)> =
-            const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+        static LEVELS: std::cell::RefCell<[u8; LEVELS_LEN]> =
+            const { std::cell::RefCell::new([0; LEVELS_LEN]) };
     }
-    LEVELS.with_borrow_mut(|scratch| {
-        let (buf, dirty) = (&mut scratch.0, &mut scratch.1);
-        // Only nonzero coefficient locations are ever dirty. Clearing those is
-        // substantially cheaper than zeroing a padded TX32 plane for every R-D
-        // candidate, and padding bytes remain zero for the lifetime of the TLS.
-        for &idx in dirty.iter() {
-            buf[idx] = 0;
-        }
-        dirty.clear();
-        // `get_lo_ctx_2d` reads up to two rows/columns past a position, so the
-        // plane is padded exactly as the coder's own `levels` arrays are.
-        let need = (w + 2) * (h + 2);
-        if buf.len() < need {
-            buf.resize(need, 0);
-        }
-        f(&mut buf[..need], dirty)
+    LEVELS.with_borrow_mut(|buf| {
+        buf[..(w + 2) * h].fill(0);
+        f(buf)
     })
+}
+
+/// Add a bypass bit for every nonzero AC, preserving the result of the
+/// original left-to-right f32 sum. If count <= bits we can cross at most
+/// one power of two. Below 2^23, each subsequent +1 advances an even number
+/// of ULPs, so rounding the crossing once preserves even tie breaking.
+#[inline]
+fn add_ac_signs(mut bits: f32, count: usize) -> f32 {
+    if bits >= count as f32 && bits < (1 << 22) as f32 {
+        return bits + count as f32;
+    }
+    for _ in 0..count {
+        bits += 1.0;
+    }
+    bits
 }
 
 /// Rate, in bits, that the coefficient coder will spend on `cf` — the same
@@ -159,10 +179,9 @@ pub(crate) fn real_block_bits_bounded(cf: &[i32], scan: &[u32], c: &RateCtx, bou
         };
     };
 
-    let base_tok = &c.cdfs.base_tok[cls][pl];
-    let br_tok = &c.cdfs.br_tok[cls.min(3)][pl];
-    let eob_base = &c.cdfs.eob_base[cls][pl];
-    let eob_hi = &c.cdfs.eob_hi[cls][pl];
+    let br_c = &c.tables.br[cls.min(3)][pl];
+    let eob_base = &c.tables.eob_base[cls][pl];
+    let eob_hi = &c.tables.eob_hi[cls][pl];
     let dc_sign = &c.cdfs.dc_sign[pl][c.dcs_ctx];
 
     let mut bits = match c.skip_bits {
@@ -178,9 +197,9 @@ pub(crate) fn real_block_bits_bounded(cf: &[i32], scan: &[u32], c: &RateCtx, bou
     if eob == 0 {
         let m = cf[0].unsigned_abs();
         bits += cdf_cost_with_table(c.eob_bin, 0, cost_table);
-        bits += cdf_cost_with_table(&eob_base[0], m.min(3) as usize - 1, cost_table);
+        bits += eob_base[0][m.min(3) as usize - 1];
         if m.min(3) == 3 {
-            bits += hi_tok_cost_with_table(m, &br_tok[0], cost_table);
+            bits += hi_tok_cost(m, &br_c[0]);
         }
         bits += cdf_cost_with_table(dc_sign, (cf[0] < 0) as usize, cost_table);
         return bits;
@@ -188,107 +207,91 @@ pub(crate) fn real_block_bits_bounded(cf: &[i32], scan: &[u32], c: &RateCtx, bou
 
     // eob_pt: the bin, then the hi bit and the remaining bypass bits that pin
     // the exact position. This is the term the proxy charges a flat 2 bits for.
-    let eob_bin = if eob < 2 {
-        eob
-    } else {
-        32 - (eob as u32).leading_zeros() as usize
-    };
+    let eob_bin = (usize::BITS - eob.leading_zeros()) as usize;
     bits += cdf_cost_with_table(c.eob_bin, eob_bin, cost_table);
     if eob_bin > 1 {
         let nbits = eob_bin - 2;
-        bits += cdf_cost_with_table(&eob_hi[eob_bin], (eob >> nbits) & 1, cost_table);
+        bits += eob_hi[eob_bin][(eob >> nbits) & 1];
         bits += nbits as f32; // equiprobable extra bits
     }
 
     if bits > bound {
         return f32::INFINITY;
     }
-    debug_assert_eq!(scan.len(), w * h);
-    let n = scan.len();
-    let log2h = h.trailing_zeros() as usize;
+    // The trellis may already have trimmed a known-zero suffix. The
+    // terminal context thresholds always use the full transform area.
+    let n = w * h;
+    debug_assert!(scan.len() <= n);
     let stride = h;
-    let offsets = if w < h {
-        &LO_CTX_OFF_WLH
-    } else if w > h {
-        &LO_CTX_OFF_WGH
-    } else {
-        &LO_CTX_OFF
-    };
-
+    let positions = coef_positions(w, h);
     let bt_c = &c.tables.bt[cls][pl];
-    let br_c = &c.tables.br[cls.min(3)][pl];
     {
-        with_levels(w, h, |levels, dirty| {
+        with_levels(w, h, move |levels| {
+            // Keep these checks inside the TLS closure. Checking positions[rc]
+            // then proves the same index fits cf and all five neighbor offsets
+            // fit levels, without extra checks in the inner coefficient loop.
+            assert!(stride <= 32 && positions.len() <= 32 * 32);
+            let cf = &cf[..positions.len()];
+            let mut bits = bits;
             // The eob coefficient uses the eob_base CDF (not base_tok) and a br
             // context that depends only on its own position.
             let ctx_e = 1 + (eob > (n >> 3)) as usize + (eob > (n >> 2)) as usize;
             let rc = scan[eob] as usize;
-            let (ex, ey) = (rc >> log2h, rc & (h - 1));
             let m = cf[rc].unsigned_abs();
             let eob_tok = m.min(3) - 1;
-            bits += cdf_cost_with_table(&eob_base[ctx_e], eob_tok as usize, cost_table);
+            bits += eob_base[ctx_e][eob_tok as usize];
             if eob_tok == 2 {
-                let bc = if (ex | ey) > 1 { 14 } else { 7 };
-                bits += hi_tok_cost_with_table(m, &br_tok[bc], cost_table);
+                let bc = positions[rc].br as usize;
+                bits += hi_tok_cost(m, &br_c[bc]);
             }
-            let eob_pos = ex * stride + ey;
-            levels[eob_pos] = level_byte(m);
-            dirty.push(eob_pos);
+            levels[rc] = level_byte(m);
 
             // Interior coefficients, reverse scan — each token's context comes from
             // the neighbors already written into `levels`.
             let mut ac_nonzero = 1usize; // the nonzero EOB coefficient
-            for i in (1..eob).rev() {
-                if i & 15 == 0 && bits > bound {
+            // Group from index 1 so the first token of each full group
+            // in reverse order is exactly the original i % 16 == 0 check.
+            for group in scan[1..eob].chunks(16).rev() {
+                if group.len() == 16 && bits > bound {
                     return f32::INFINITY;
                 }
-                let rc_i = scan[i] as usize;
-                let (x, y) = (rc_i >> log2h, rc_i & (h - 1));
-                let (ctx, hi_mag) = get_lo_ctx_2d(levels, x, y, offsets, stride);
-                let m = cf[rc_i].unsigned_abs();
-                let tok = m.min(3);
-                bits += bt_c[ctx][tok as usize];
-                if tok == 3 {
-                    let mag = hi_mag & 63;
-                    let bc = (if (y | x) > 1 { 14 } else { 7 })
-                        + if mag > 12 { 6 } else { (mag + 1) >> 1 };
-                    let bc = bc as usize;
-                    let total_br =
-                        (m as i32 - (NUM_BASE_LEVELS + 1)).min(COEFF_BASE_RANGE) as usize;
-                    bits += br_c[bc][total_br];
-                    if m >= 15 {
-                        bits += golomb_cost(m - 15);
+                for &rc in group.iter().rev() {
+                    let rc_i = rc as usize;
+                    let pos = positions[rc_i];
+                    let (ctx, hi_mag) = pos.base_context(levels, rc_i, stride);
+                    let m = cf[rc_i].unsigned_abs();
+                    let tok = m.min(3);
+                    bits += bt_c[ctx][tok as usize];
+                    if tok == 3 {
+                        let bc = pos.br_context(hi_mag);
+                        let total_br =
+                            (m as i32 - (NUM_BASE_LEVELS + 1)).min(COEFF_BASE_RANGE) as usize;
+                        bits += br_c[bc][total_br];
+                        if m >= 15 {
+                            bits += golomb_cost(m - 15);
+                        }
                     }
-                }
-                if m != 0 {
-                    let pos = x * stride + y;
-                    levels[pos] = level_byte(m);
-                    dirty.push(pos);
-                    ac_nonzero += 1;
+                    // The rate walk's stride is h, so rc is already a level offset.
+                    levels[rc_i] = level_byte(m);
+                    ac_nonzero += usize::from(m != 0);
                 }
             }
 
             // DC token (context 0) and its base-range ladder.
             let dm = cf[0].unsigned_abs();
             let dc_tok = dm.min(3);
-            bits += cdf_cost_with_table(&base_tok[0], dc_tok as usize, cost_table);
+            bits += bt_c[0][dc_tok as usize];
             if dc_tok == 3 {
                 let mag =
                     (levels[1] as u32 + levels[stride] as u32 + levels[stride + 1] as u32) & 63;
                 let bc = if mag > 12 { 6 } else { (mag + 1) >> 1 };
-                bits += hi_tok_cost_with_table(dm, &br_tok[bc as usize], cost_table);
+                bits += hi_tok_cost(dm, &br_c[bc as usize]);
             }
             if cf[0] != 0 {
                 bits += cdf_cost_with_table(dc_sign, (cf[0] < 0) as usize, cost_table);
             }
 
-            // One bypass sign bit per nonzero AC (the Golomb tail is already folded
-            // into `hi_tok_cost` above). Keep the original repeated f32 additions,
-            // but avoid a second random-access scan over the coefficients.
-            for _ in 0..ac_nonzero {
-                bits += 1.0;
-            }
-            bits
+            add_ac_signs(bits, ac_nonzero)
         })
     }
 }
@@ -297,6 +300,97 @@ pub(crate) fn real_block_bits_bounded(cf: &[i32], scan: &[u32], c: &RateCtx, bou
 mod tests {
     use super::*;
     use crate::tables::{SCAN_4X8, SCAN_8X4, SCAN_8X8};
+
+    #[test]
+    fn trimmed_scan_keeps_full_transform_rate_context() {
+        let cdfs = Cdfs::new(0);
+        let tables = CoefCostTables::build(&cdfs);
+        let c = ctx(&cdfs, &tables);
+        for last in [0, 1, 7, 8, 9, 15, 16, 17, 31, 32, 63] {
+            for dc in [-1, 0, 1] {
+                let mut cf = [0; 64];
+                cf[SCAN_8X8[last] as usize] = 3;
+                cf[0] = dc;
+                let prefix = &SCAN_8X8[..=last];
+                let full = real_block_bits(&cf, &SCAN_8X8, &c);
+                for bound in [full * 0.5, full, f32::INFINITY] {
+                    assert_eq!(
+                        real_block_bits_bounded(&cf, prefix, &c, bound).to_bits(),
+                        real_block_bits_bounded(&cf, &SCAN_8X8, &c, bound).to_bits(),
+                        "last={last} dc={dc} bound={bound}",
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_rate_checks_before_each_sixteenth_interior_token() {
+        let cdfs = Cdfs::new(0);
+        let tables = CoefCostTables::build(&cdfs);
+        let c = ctx(&cdfs, &tables);
+        for eob in [15usize, 16, 17, 31, 32, 33] {
+            let mut cf = [0; 64];
+            cf[SCAN_8X8[eob] as usize] = 127;
+            let full = real_block_bits(&cf, &SCAN_8X8, &c);
+            assert_eq!(real_block_bits_bounded(&cf, &SCAN_8X8, &c, full), full);
+            // Allow the EOB position header, but not the large terminal.
+            // An EOB at 16 has only 15 interiors, so no check follows it.
+            let bin = (usize::BITS - eob.leading_zeros()) as usize;
+            let extra = bin - 2;
+            let header = cdf_cost(&cdfs.txb_skip[1][0], 0)
+                + cdf_cost(c.eob_bin, bin)
+                + tables.eob_hi[1][0][bin][(eob >> extra) & 1]
+                + extra as f32;
+            let limited = real_block_bits_bounded(&cf, &SCAN_8X8, &c, header);
+            assert_eq!(limited, if eob <= 16 { full } else { f32::INFINITY });
+        }
+    }
+
+    #[test]
+    fn ac_sign_cost_matches_sequential_rounding() {
+        for exp in 0..=23 {
+            let boundary = (1u32 << exp) as f32;
+            for count in [1, 2, 3, 7, 15, 63, 255, 511, 1023] {
+                let start = (boundary - count as f32 * 0.5).max(1.0);
+                for offset in -3..=3 {
+                    let bits = f32::from_bits(start.to_bits().wrapping_add_signed(offset));
+                    let expected = (0..count).fold(bits, |v, _| v + 1.0);
+                    assert_eq!(add_ac_signs(bits, count).to_bits(), expected.to_bits());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cached_terminal_costs_match_the_symbol_walk() {
+        for q in 0..4 {
+            let cdfs = Cdfs::new(q);
+            let tables = CoefCostTables::build(&cdfs);
+            for cls in 0..5 {
+                for pl in 0..2 {
+                    for (ctx, cdf) in cdfs.eob_base[cls][pl].iter().enumerate() {
+                        for sym in 0..3 {
+                            assert_eq!(tables.eob_base[cls][pl][ctx][sym], cdf_cost(cdf, sym));
+                        }
+                    }
+                    for (bin, cdf) in cdfs.eob_hi[cls][pl].iter().enumerate() {
+                        for bit in 0..2 {
+                            assert_eq!(tables.eob_hi[cls][pl][bin][bit], cdf_cost(cdf, bit));
+                        }
+                    }
+                    for (ctx, cdf) in cdfs.br_tok[cls.min(3)][pl].iter().enumerate() {
+                        for level in (3..=32).chain([63, 255, 1024]) {
+                            assert_eq!(
+                                hi_tok_cost(level, &tables.br[cls.min(3)][pl][ctx]),
+                                crate::cost::hi_tok_cost_with_table(level, cdf, cost_q_table())
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     fn ctx<'a>(cdfs: &'a Cdfs, tables: &'a CoefCostTables) -> RateCtx<'a> {
         RateCtx {

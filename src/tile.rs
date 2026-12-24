@@ -4872,6 +4872,62 @@ mod tests {
     }
 
     #[test]
+    fn fast_exact_colour_maps_round_trip_with_dav1d() {
+        let Some(decoder) = dav1d() else {
+            return;
+        };
+        // Independent Y and UV patterns prevent CfL from predicting the
+        // chroma. Repeated U values exercise the colour cache across blocks.
+        let (w, h) = (128, 128);
+        let mut state = 1u32;
+        let mut next = || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 30) as usize
+        };
+        let y: Vec<u16> = (0..w * h).map(|_| [0, 255][next() & 1]).collect();
+        for sub in [0, 1] {
+            let n = (w >> sub) * (h >> sub);
+            let (u, v): (Vec<u16>, Vec<u16>) = (0..n)
+                .map(|_| [(32, 32), (32, 224), (224, 32), (224, 224)][next()])
+                .unzip();
+            let encode = if sub == 0 {
+                crate::dispatch::encode_lossy_444::<u16>
+            } else {
+                crate::dispatch::encode_lossy_420::<u16>
+            };
+            let run = |threads| {
+                encode(
+                    80,
+                    8,
+                    w,
+                    h,
+                    &y,
+                    &u,
+                    &v,
+                    None,
+                    &crate::par::Pool::new(threads),
+                    Speed::Fast,
+                    false,
+                    crate::coder::VarianceBoost::off(),
+                    false,
+                    false,
+                    true,
+                    true,
+                    false,
+                )
+            };
+            let obu = run(1);
+            assert_eq!(obu, run(4));
+            let decoded = decode_obu(&decoder, &obu, &format!("fast-uv-{sub}"));
+            let expected: Vec<u8> = y.iter().chain(&u).chain(&v).map(|&x| x as u8).collect();
+            assert!(
+                decoded == expected,
+                "incorrect palette reconstruction, sub={sub}"
+            );
+        }
+    }
+
+    #[test]
     fn lossy_intrabc_odd_dv_420_chroma_matches_dav1d_bilinear() {
         let Some(decoder) = dav1d() else {
             return;

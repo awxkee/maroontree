@@ -31,20 +31,6 @@ use crate::quant::{Dct, qm_row};
 use crate::util::FastRound;
 use std::sync::OnceLock;
 
-#[cfg(test)]
-macro_rules! neon_fwd_tx {
-    ($neon:ident, $scalar:ident, $input:expr, $dc_q:expr, $ac_q:expr) => {{
-        #[cfg(all(target_arch = "aarch64", feature = "neon"))]
-        {
-            unsafe { crate::neon::$neon($input, $dc_q, $ac_q) }
-        }
-        #[cfg(not(all(target_arch = "aarch64", feature = "neon")))]
-        {
-            $scalar($input, $dc_q, $ac_q)
-        }
-    }};
-}
-
 pub(crate) const WC4_0: i32 = 35468; // 0.541196  * 65536
 pub(crate) const WC4_1: i32 = 85627; // 1.306563  * 65536
 pub(crate) const WC8_0: i32 = 33410; // k=0: 0.5097956
@@ -140,17 +126,6 @@ fn apply_qmatrix_result<const N: usize>(
         apply(&mut quantized.0, &mut quantized.1, inverse_weights);
     }
     quantized
-}
-
-#[cfg(test)]
-#[inline]
-fn apply_qmatrix_result_scalar<const N: usize>(
-    quantized: ([i32; N], [f32; N]),
-    quant: &impl Dct,
-    w: usize,
-    h: usize,
-) -> ([i32; N], [f32; N]) {
-    apply_qmatrix_result(quantized, quant, w, h, apply_qmatrix)
 }
 
 /// fmla equivalent: a * SQRT2 + b, all in Q15 domain
@@ -979,66 +954,22 @@ fn dctadst8x16_quant_t_direct(
 
 #[cfg(test)]
 pub(crate) fn adstdct16x8_t(residual: &[i32; 128], quant: &impl Dct) -> ([i32; 128], [f32; 128]) {
-    apply_qmatrix_result_scalar(
-        neon_fwd_tx!(
-            adstdct16x8_neon_quant_t,
-            adstdct16x8_quant_t_direct,
-            residual,
-            quant.q_mult_dc(),
-            quant.q_mult_ac()
-        ),
-        quant,
-        16,
-        8,
-    )
+    DctDispatch::selected().adstdct16x8_t(residual, quant)
 }
 
 #[cfg(test)]
 pub(crate) fn dctadst16x8_t(residual: &[i32; 128], quant: &impl Dct) -> ([i32; 128], [f32; 128]) {
-    apply_qmatrix_result_scalar(
-        neon_fwd_tx!(
-            dctadst16x8_neon_quant_t,
-            dctadst16x8_quant_t_direct,
-            residual,
-            quant.q_mult_dc(),
-            quant.q_mult_ac()
-        ),
-        quant,
-        16,
-        8,
-    )
+    DctDispatch::selected().dctadst16x8_t(residual, quant)
 }
 
 #[cfg(test)]
 pub(crate) fn adstdct8x16_t(residual: &[i32; 128], quant: &impl Dct) -> ([i32; 128], [f32; 128]) {
-    apply_qmatrix_result_scalar(
-        neon_fwd_tx!(
-            adstdct8x16_neon_quant_t,
-            adstdct8x16_quant_t_direct,
-            residual,
-            quant.q_mult_dc(),
-            quant.q_mult_ac()
-        ),
-        quant,
-        8,
-        16,
-    )
+    DctDispatch::selected().adstdct8x16_t(residual, quant)
 }
 
 #[cfg(test)]
 pub(crate) fn dctadst8x16_t(residual: &[i32; 128], quant: &impl Dct) -> ([i32; 128], [f32; 128]) {
-    apply_qmatrix_result_scalar(
-        neon_fwd_tx!(
-            dctadst8x16_neon_quant_t,
-            dctadst8x16_quant_t_direct,
-            residual,
-            quant.q_mult_dc(),
-            quant.q_mult_ac()
-        ),
-        quant,
-        8,
-        16,
-    )
+    DctDispatch::selected().dctadst8x16_t(residual, quant)
 }
 
 fn f1ddct_rect_quant_t_direct(
@@ -3000,34 +2931,12 @@ fn dct4x16_quant_t_direct(input: &[i32; 64], dc_q: i32, ac_q: i32) -> ([i32; 64]
 
 #[cfg(test)]
 pub(crate) fn dct16x4_t(residual: &[i32; 64], quant: &impl Dct) -> ([i32; 64], [f32; 64]) {
-    apply_qmatrix_result_scalar(
-        neon_fwd_tx!(
-            dct16x4_neon_quant_t,
-            dct16x4_quant_t_direct,
-            residual,
-            quant.q_mult_dc(),
-            quant.q_mult_ac()
-        ),
-        quant,
-        16,
-        4,
-    )
+    DctDispatch::selected().dct16x4_t(residual, quant)
 }
 
 #[cfg(test)]
 pub(crate) fn dct4x16_t(residual: &[i32; 64], quant: &impl Dct) -> ([i32; 64], [f32; 64]) {
-    apply_qmatrix_result_scalar(
-        neon_fwd_tx!(
-            dct4x16_neon_quant_t,
-            dct4x16_quant_t_direct,
-            residual,
-            quant.q_mult_dc(),
-            quant.q_mult_ac()
-        ),
-        quant,
-        4,
-        16,
-    )
+    DctDispatch::selected().dct4x16_t(residual, quant)
 }
 
 fn dct16x8_quant_t_direct(input: &[i32; 128], dc_q: i32, ac_q: i32) -> ([i32; 128], [f32; 128]) {
@@ -3058,18 +2967,7 @@ fn dct16x8_quant_t_direct(input: &[i32; 128], dc_q: i32, ac_q: i32) -> ([i32; 12
 
 #[cfg(test)]
 pub(crate) fn dct16x8_t(residual: &[i32; 128], quant: &impl Dct) -> ([i32; 128], [f32; 128]) {
-    apply_qmatrix_result_scalar(
-        neon_fwd_tx!(
-            dct16x8_neon_quant_t,
-            dct16x8_quant_t_direct,
-            residual,
-            quant.q_mult_dc(),
-            quant.q_mult_ac()
-        ),
-        quant,
-        16,
-        8,
-    )
+    DctDispatch::selected().dct16x8_t(residual, quant)
 }
 
 #[inline]
@@ -3197,56 +3095,17 @@ fn fwd_adst4_1d(inp: &[i32; 4]) -> [i32; 4] {
 
 #[cfg(test)]
 pub(crate) fn adst4x4_t(residual: &[i32; 16], quant: &impl Dct) -> ([i32; 16], [f32; 16]) {
-    let m_dc = mul_q16(quant.q_mult_dc(), RATIO_4X4_Q16);
-    let m_ac = mul_q16(quant.q_mult_ac(), RATIO_4X4_Q16);
-    apply_qmatrix_result_scalar(
-        neon_fwd_tx!(
-            adst4x4_neon_quant_t,
-            adst4x4_quant_t_direct,
-            residual,
-            m_dc,
-            m_ac
-        ),
-        quant,
-        4,
-        4,
-    )
+    DctDispatch::selected().adst4x4_t(residual, quant)
 }
 
 #[cfg(test)]
 pub(crate) fn adstdct4x4_t(residual: &[i32; 16], quant: &impl Dct) -> ([i32; 16], [f32; 16]) {
-    let m_dc = mul_q16(quant.q_mult_dc(), RATIO_4X4_Q16);
-    let m_ac = mul_q16(quant.q_mult_ac(), RATIO_4X4_Q16);
-    apply_qmatrix_result_scalar(
-        neon_fwd_tx!(
-            adstdct4x4_neon_quant_t,
-            adstdct4x4_quant_t_direct,
-            residual,
-            m_dc,
-            m_ac
-        ),
-        quant,
-        4,
-        4,
-    )
+    DctDispatch::selected().adstdct4x4_t(residual, quant)
 }
 
 #[cfg(test)]
 pub(crate) fn dctadst4x4_t(residual: &[i32; 16], quant: &impl Dct) -> ([i32; 16], [f32; 16]) {
-    let m_dc = mul_q16(quant.q_mult_dc(), RATIO_4X4_Q16);
-    let m_ac = mul_q16(quant.q_mult_ac(), RATIO_4X4_Q16);
-    apply_qmatrix_result_scalar(
-        neon_fwd_tx!(
-            dctadst4x4_neon_quant_t,
-            dctadst4x4_quant_t_direct,
-            residual,
-            m_dc,
-            m_ac
-        ),
-        quant,
-        4,
-        4,
-    )
+    DctDispatch::selected().dctadst4x4_t(residual, quant)
 }
 
 #[inline]

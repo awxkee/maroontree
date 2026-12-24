@@ -47,6 +47,7 @@ type AllZeroI32Fn = fn(&[i32]) -> bool;
 type ResidualMomentsFn = fn(&[u16], usize, &[i32], usize, usize, usize) -> (i64, i64);
 /// [`weighted_sse_scalar`] of a `w`-pitched `w`x`h` error block.
 type WeightedSseFn = fn(&[i32], usize, usize) -> f32;
+type WeightedReconFn = fn(SrcBlock<'_>, &[i32], &[i32], i32, i32) -> f32;
 
 /// Largest block any distortion kernel sees (64x64).
 const MAX_BLOCK_PIXELS: usize = 64 * 64;
@@ -184,6 +185,7 @@ pub(crate) struct RdDispatch {
     all_zero_i32: AllZeroI32Fn,
     residual_moments: ResidualMomentsFn,
     weighted_sse: WeightedSseFn,
+    weighted_recon: Option<WeightedReconFn>,
     /// Scale on the weighted decision distortion; 0 = plain SSE.
     wsse_scale: f32,
 }
@@ -207,6 +209,7 @@ impl RdDispatch {
             all_zero_i32: all_zero_i32_scalar,
             residual_moments: residual_moments_scalar,
             weighted_sse: weighted_sse_scalar,
+            weighted_recon: None,
             wsse_scale: 0.0,
         }
     }
@@ -307,6 +310,13 @@ impl RdDispatch {
             dispatch.all_zero_i32 = all_zero_i32_neon_wrap;
             dispatch.residual_moments = residual_moments_neon_wrap;
             dispatch.weighted_sse = weighted_sse_neon_wrap;
+            dispatch.weighted_recon = Some(|src, pred, resid, dc, maxv| unsafe {
+                if pred.is_empty() {
+                    crate::neon::weighted_recon_neon::<true>(src, pred, resid, dc, maxv)
+                } else {
+                    crate::neon::weighted_recon_neon::<false>(src, pred, resid, dc, maxv)
+                }
+            });
         }
         #[cfg(all(target_arch = "x86_64", feature = "avx"))]
         if std::is_x86_feature_detected!("avx2") {
@@ -324,8 +334,16 @@ impl RdDispatch {
             dispatch.sum_u16 = sum_u16_avx2_wrap;
             dispatch.sum_u16_strided = sum_u16_strided_avx2_wrap;
             dispatch.all_zero_i32 = all_zero_i32_avx2_wrap;
+            dispatch.residual_moments = residual_moments_avx2_wrap;
             if std::is_x86_feature_detected!("fma") {
                 dispatch.weighted_sse = weighted_sse_avx2_wrap;
+                dispatch.weighted_recon = Some(|src, pred, resid, dc, maxv| unsafe {
+                    if pred.is_empty() {
+                        crate::avx::weighted_recon_avx2::<true>(src, pred, resid, dc, maxv)
+                    } else {
+                        crate::avx::weighted_recon_avx2::<false>(src, pred, resid, dc, maxv)
+                    }
+                });
             }
         }
         dispatch
@@ -445,6 +463,52 @@ impl RdDispatch {
         (self.recon_add_dc)(&mut dst[..n], dc, &resid[..n], max);
     }
 
+    /// Use fused reconstruction only for whole 4x4 tiles. Edge pixels
+    /// still go through the error buffer to receive the usual zero padding.
+    #[inline]
+    fn weighted_reconstruction(
+        &self,
+        src: SrcBlock<'_>,
+        pred: &[i32],
+        resid: &[i32],
+        dc: i32,
+        maxv: i32,
+    ) -> Option<i64> {
+        let f = self.weighted_recon?;
+        if src.is_clipped() || !(src.w | src.h).is_multiple_of(4) || resid.is_empty() {
+            return None;
+        }
+        Some((f(src, pred, resid, dc, maxv) * self.wsse_scale).round() as i64)
+    }
+
+    /// Full square blocks need no edge masking. Fixed row widths let the
+    /// compiler vectorize the clipped differences before the usual WSSE.
+    #[inline]
+    pub(crate) fn sse_recon_square<const N: usize, const D: usize>(
+        &self,
+        pred: &[i32; N],
+        resid: &[i32; N],
+        src: SrcBlock<'_>,
+        bd: u8,
+    ) -> i64 {
+        if self.wsse_scale <= 0.0 || src.vis() != (D, D) {
+            return self.sse_recon(pred, resid, src, bd);
+        }
+        let maxv = (1i32 << bd) - 1;
+        if let Some(cost) = self.weighted_reconstruction(src, pred, resid, 0, maxv) {
+            return cost;
+        }
+        let mut err = [0; N];
+        for y in 0..D {
+            let row = &src.data[y * src.stride..][..D];
+            for (x, &sample) in row.iter().enumerate() {
+                let i = y * D + x;
+                err[i] = i32::from(sample) - (pred[i] + resid[i]).clamp(0, maxv);
+            }
+        }
+        self.wsse_err(&err, D, D)
+    }
+
     /// SSE of `clamp(pred + resid)` against the VISIBLE part of `src`.
     ///
     /// `pred`/`resid` are packed `src.w()`-wide. Fully visible and row-clipped
@@ -461,6 +525,9 @@ impl RdDispatch {
         }
         let maxv = (1i32 << bd) - 1;
         if self.wsse_scale > 0.0 {
+            if let Some(cost) = self.weighted_reconstruction(src, pred, resid, 0, maxv) {
+                return cost;
+            }
             let stride = src.stride;
             return self.weighted_dist(vw, vh, |x, y| {
                 let i = y * w + x;
@@ -696,6 +763,9 @@ impl RdDispatch {
         }
         let maxv = (1i32 << bd) - 1;
         if self.wsse_scale > 0.0 {
+            if let Some(cost) = self.weighted_reconstruction(src, pred, residual, dc, maxv) {
+                return cost as f32;
+            }
             let stride = src.stride;
             return self.weighted_dist(vw, vh, |x, y| {
                 let i = y * w + x;
@@ -758,8 +828,11 @@ impl RdDispatch {
     #[inline]
     pub(crate) fn preserve_dc(&self, coefficient: &mut i32, residual: &[i32]) {
         debug_assert!(!residual.is_empty());
+        if *coefficient != 0 {
+            return;
+        }
         let mean = self.sum_i32(residual) / residual.len() as i32;
-        if *coefficient == 0 && mean.abs() >= 8 {
+        if mean.abs() >= 8 {
             *coefficient = mean.signum();
         }
     }
@@ -1013,6 +1086,19 @@ fn weighted_sse_avx2_wrap(err: &[i32], w: usize, h: usize) -> f32 {
 #[cfg(all(target_arch = "x86_64", feature = "avx"))]
 fn all_zero_i32_avx2_wrap(values: &[i32]) -> bool {
     unsafe { crate::avx::all_zero_i32_avx2(values) }
+}
+
+#[inline]
+#[cfg(all(target_arch = "x86_64", feature = "avx"))]
+fn residual_moments_avx2_wrap(
+    src: &[u16],
+    src_stride: usize,
+    pred: &[i32],
+    pred_stride: usize,
+    w: usize,
+    h: usize,
+) -> (i64, i64) {
+    unsafe { crate::avx::residual_moments_avx2(src, src_stride, pred, pred_stride, w, h) }
 }
 
 #[inline]
@@ -1489,6 +1575,7 @@ mod satd_tests {
         for &(w, h) in &[
             (4usize, 4usize),
             (8, 8),
+            (12, 7),
             (16, 8),
             (8, 16),
             (16, 16),
@@ -1513,6 +1600,11 @@ mod satd_tests {
             );
             assert_eq!(a, b, "{w}x{h}");
         }
+        let n = 64 * 64;
+        assert_eq!(
+            rd.residual_moments_raw(&vec![0; n], 64, &vec![4095; n], 64, 64, 64),
+            (-4095 * n as i64, 4095 * 4095 * n as i64)
+        );
     }
 
     use super::*;
@@ -2009,6 +2101,80 @@ mod satd_tests {
             let plain: f32 = e.iter().map(|&v| (v * v) as f32).sum();
             assert!(want > 0.2 * plain && want < 1.8 * plain, "{w}x{h}");
         }
+    }
+
+    #[test]
+    fn weighted_reconstruction_matches_packed_errors() {
+        let rd = RdDispatch::selected().with_weighted_sse(Some(0.75));
+        #[cfg(all(target_arch = "x86_64", feature = "avx"))]
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            assert!(rd.weighted_recon.is_some());
+        }
+        for (w, h) in [
+            (4, 8),
+            (8, 8),
+            (12, 8),
+            (16, 8),
+            (16, 16),
+            (32, 32),
+            (64, 64),
+        ] {
+            for bd in [8u8, 10, 12] {
+                let maxv = (1i32 << bd) - 1;
+                let stride = w + 7;
+                let plane: Vec<_> = (0..stride * h)
+                    .map(|i| ((151 * i) as i32 & maxv) as u16)
+                    .collect();
+                let block = SrcBlock::new(&plane, stride, 3, 0, w, h, w + 3, h);
+                let pred: Vec<_> = (0..w * h).map(|i| (31 * i) as i32 & maxv).collect();
+                let resid: Vec<_> = (0..w * h)
+                    .map(|i| ((191 * i) % 8191) as i32 - 4095)
+                    .collect();
+                let dc = maxv / 3;
+                for p in [&pred[..], &[]] {
+                    let err: Vec<_> = (0..w * h)
+                        .map(|i| {
+                            let prediction = if p.is_empty() { dc } else { p[i] };
+                            let r = (prediction + resid[i]).clamp(0, maxv);
+                            i32::from(block.row(i / w)[i % w]) - r
+                        })
+                        .collect();
+                    let expected = (rd.weighted_sse)(&err, w, h);
+                    if let Some(f) = rd.weighted_recon {
+                        assert_eq!(f(block, p, &resid, dc, maxv).to_bits(), expected.to_bits());
+                    }
+                    let cost = rd.wsse_err(&err, w, h);
+                    assert_eq!(rd.chroma_sse(block, bd, p, dc, &resid), cost as f32);
+                    if !p.is_empty() {
+                        assert_eq!(rd.sse_recon(p, &resid, block, bd), cost);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn square_reconstruction_matches_generic_distortion() {
+        fn check<const N: usize, const D: usize>() {
+            let stride = D + 5;
+            let plane: Vec<_> = (0..stride * D).map(|i| ((19 * i) % 1024) as u16).collect();
+            let pred = std::array::from_fn::<_, N, _>(|i| (31 * i % 1024) as i32);
+            let resid = std::array::from_fn::<_, N, _>(|i| (73 * i % 1201) as i32 - 600);
+            for (w, h) in [(D, D), (D - 1, D), (D, D - 1), (0, 0)] {
+                let block = SrcBlock::new(&plane, stride, 0, 0, D, D, w, h);
+                for scale in [None, Some(0.75)] {
+                    let rd = RdDispatch::selected().with_weighted_sse(scale);
+                    assert_eq!(
+                        rd.sse_recon_square::<N, D>(&pred, &resid, block, 10),
+                        rd.sse_recon(&pred, &resid, block, 10)
+                    );
+                }
+            }
+        }
+        check::<16, 4>();
+        check::<64, 8>();
+        check::<256, 16>();
+        check::<1024, 32>();
     }
 
     #[test]

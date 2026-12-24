@@ -598,6 +598,7 @@ impl<'a> LossyTile<'a> {
                 32,
                 32,
                 self.dcdf(),
+                self.coef_cost_tables(),
                 3,
                 0,
                 &self.dcdf().eob_bin_1024_l,

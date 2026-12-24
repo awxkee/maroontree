@@ -29,7 +29,8 @@
 
 use core::arch::aarch64::*;
 
-use crate::cost::{COEF_RATE_LUT, coef_rate_bits, rate_cost};
+use crate::cost::COEF_RATE_LUT;
+use crate::trellis_dist::round_down_scalar_one;
 
 #[target_feature(enable = "neon")]
 pub(crate) fn trellis_dist_current_zero_scan_neon(
@@ -64,15 +65,12 @@ pub(crate) fn trellis_dist_current_zero_scan_neon(
                 *cf.get_unchecked(r3),
             ]
         };
-        let qv = [
-            if r0 == 0 { dc_q2 } else { ac_q2 },
-            if r1 == 0 { dc_q2 } else { ac_q2 },
-            if r2 == 0 { dc_q2 } else { ac_q2 },
-            if r3 == 0 { dc_q2 } else { ac_q2 },
-        ];
         let t = vabsq_f32(unsafe { vld1q_f32(tv.as_ptr()) });
         let l = vcvtq_f32_s32(vabsq_s32(unsafe { vld1q_s32(lv.as_ptr()) }));
-        let q = unsafe { vld1q_f32(qv.as_ptr()) };
+        let mut q = vdupq_n_f32(ac_q2);
+        if i == 0 {
+            q = vsetq_lane_f32::<0>(dc_q2, q);
+        }
         let e = vsubq_f32(t, l);
         let cur = vmulq_f32(q, vmulq_f32(e, e));
         let zero = vmulq_f32(q, vmulq_f32(t, t));
@@ -96,30 +94,15 @@ pub(crate) fn trellis_dist_current_zero_scan_neon(
     }
 }
 
-#[inline]
-fn round_down_scalar_one(
-    cf: &mut [i32],
-    tf: &[f32],
-    rc: usize,
-    dc_q2: f32,
-    ac_q2: f32,
-    lambda: f32,
-) {
-    let c = cf[rc];
-    if c == 0 {
-        return;
+static RATE_PAIRS: [[f32; 2]; 64] = {
+    let mut pairs = [[0.0; 2]; 64];
+    let mut i = 0usize;
+    while i < pairs.len() {
+        pairs[i] = [COEF_RATE_LUT[i], COEF_RATE_LUT[i.saturating_sub(1)]];
+        i += 1;
     }
-    let l = c.unsigned_abs();
-    let dq2 = if rc == 0 { dc_q2 } else { ac_q2 };
-    let at = tf[rc].abs();
-    let e_l = at - l as f32;
-    let e_dn = at - (l - 1) as f32;
-    let cost_l = dq2 * (e_l * e_l) + rate_cost(lambda, coef_rate_bits(l));
-    let cost_dn = dq2 * (e_dn * e_dn) + rate_cost(lambda, coef_rate_bits(l - 1));
-    if cost_dn < cost_l {
-        cf[rc] = if c < 0 { -(l as i32 - 1) } else { l as i32 - 1 };
-    }
-}
+    pairs
+};
 
 #[target_feature(enable = "neon")]
 pub(crate) fn trellis_round_down_scan_neon(
@@ -129,9 +112,11 @@ pub(crate) fn trellis_round_down_scan_neon(
     dc_q2: f32,
     ac_q2: f32,
     lambda: f32,
+    (dst_cur, dst_zero): (&mut [f32], &mut [f32]),
 ) {
     let mut i = 0usize;
     let n = scan.len();
+    assert!(dst_cur.len() >= n && dst_zero.len() >= n);
     let one_i = vdupq_n_s32(1);
     let zero_i = vdupq_n_s32(0);
     let lambda_v = vdupq_n_f32(lambda);
@@ -153,11 +138,12 @@ pub(crate) fn trellis_round_down_scan_neon(
 
         // COEF_RATE_LUT covers 0..63. Preserve exact scalar Golomb-tail behavior
         // by falling back chunk-wise as soon as any lane leaves the LUT domain.
-        if (l0 | l1 | l2 | l3) >= 64 {
-            round_down_scalar_one(cf, tf, r0, dc_q2, ac_q2, lambda);
-            round_down_scalar_one(cf, tf, r1, dc_q2, ac_q2, lambda);
-            round_down_scalar_one(cf, tf, r2, dc_q2, ac_q2, lambda);
-            round_down_scalar_one(cf, tf, r3, dc_q2, ac_q2, lambda);
+        let magnitudes = (l0 | l1 | l2 | l3) as u32;
+        if magnitudes >= 64 {
+            for (lane, rc) in [r0, r1, r2, r3].into_iter().enumerate() {
+                (dst_cur[i + lane], dst_zero[i + lane]) =
+                    round_down_scalar_one(cf, tf, rc, dc_q2, ac_q2, lambda);
+            }
             i += 4;
             continue;
         }
@@ -170,75 +156,59 @@ pub(crate) fn trellis_round_down_scan_neon(
                 *tf.get_unchecked(r3),
             ]
         };
-        let lv = [l0, l1, l2, l3];
-        let ldnv = [
-            (l0 - 1).max(0),
-            (l1 - 1).max(0),
-            (l2 - 1).max(0),
-            (l3 - 1).max(0),
-        ];
-        let qv = [
-            if r0 == 0 { dc_q2 } else { ac_q2 },
-            if r1 == 0 { dc_q2 } else { ac_q2 },
-            if r2 == 0 { dc_q2 } else { ac_q2 },
-            if r3 == 0 { dc_q2 } else { ac_q2 },
-        ];
-        let rate_l = unsafe {
-            [
-                *COEF_RATE_LUT.get_unchecked(l0 as usize),
-                *COEF_RATE_LUT.get_unchecked(l1 as usize),
-                *COEF_RATE_LUT.get_unchecked(l2 as usize),
-                *COEF_RATE_LUT.get_unchecked(l3 as usize),
-            ]
-        };
-        let rate_dn = unsafe {
-            [
-                *COEF_RATE_LUT.get_unchecked(ldnv[0] as usize),
-                *COEF_RATE_LUT.get_unchecked(ldnv[1] as usize),
-                *COEF_RATE_LUT.get_unchecked(ldnv[2] as usize),
-                *COEF_RATE_LUT.get_unchecked(ldnv[3] as usize),
-            ]
-        };
-
         let at = vabsq_f32(unsafe { vld1q_f32(tv.as_ptr()) });
-        let l = vcvtq_f32_s32(unsafe { vld1q_s32(lv.as_ptr()) });
-        let l_dn = vcvtq_f32_s32(vmaxq_s32(
-            vsubq_s32(unsafe { vld1q_s32(lv.as_ptr()) }, one_i),
-            zero_i,
-        ));
-        let q = unsafe { vld1q_f32(qv.as_ptr()) };
+        // The scan starts with DC and visits each position exactly once.
+        let mut q = vdupq_n_f32(ac_q2);
+        if i == 0 {
+            q = vsetq_lane_f32::<0>(dc_q2, q);
+        }
+        let zero = vmulq_f32(q, vmulq_f32(at, at));
+        unsafe { vst1q_f32(dst_zero.as_mut_ptr().add(i), zero) };
+        if magnitudes == 0 {
+            unsafe { vst1q_f32(dst_cur.as_mut_ptr().add(i), zero) };
+            i += 4;
+            continue;
+        }
+        let lv = [l0, l1, l2, l3];
+        // Fetch each current/lower pair together. The quartet guard above
+        // guarantees that every index is in the 64-entry table.
+        let pair = |k: i32| unsafe { vld1_f32(RATE_PAIRS[k as usize].as_ptr()) };
+        let a = vcombine_f32(pair(l0), pair(l1));
+        let b = vcombine_f32(pair(l2), pair(l3));
+        let rate_l = vuzp1q_f32(a, b);
+        let rate_dn = vuzp2q_f32(a, b);
+
+        let lev = unsafe { vld1q_s32(lv.as_ptr()) };
+        let lower = vmaxq_s32(vsubq_s32(lev, one_i), zero_i);
+        let l = vcvtq_f32_s32(lev);
+        let l_dn = vcvtq_f32_s32(lower);
         let e_l = vsubq_f32(at, l);
         let e_dn = vsubq_f32(at, l_dn);
-        let cost_l = vfmaq_f32(
-            vmulq_f32(lambda_v, unsafe { vld1q_f32(rate_l.as_ptr()) }),
-            q,
-            vmulq_f32(e_l, e_l),
-        );
-        let cost_dn = vfmaq_f32(
-            vmulq_f32(lambda_v, unsafe { vld1q_f32(rate_dn.as_ptr()) }),
-            q,
-            vmulq_f32(e_dn, e_dn),
-        );
+        let sq_l = vmulq_f32(e_l, e_l);
+        let sq_dn = vmulq_f32(e_dn, e_dn);
+        let rate_l = vmulq_f32(lambda_v, rate_l);
+        let rate_dn = vmulq_f32(lambda_v, rate_dn);
+        let cost_l = vfmaq_f32(rate_l, q, sq_l);
+        let cost_dn = vfmaq_f32(rate_dn, q, sq_dn);
         let better = vcltq_f32(cost_dn, cost_l);
-        let mut mask = [0u32; 4];
-        unsafe { vst1q_u32(mask.as_mut_ptr(), better) };
-
-        if mask[0] != 0 && c0 != 0 {
-            unsafe { *cf.get_unchecked_mut(r0) = if c0 < 0 { -(l0 - 1) } else { l0 - 1 } };
-        }
-        if mask[1] != 0 && c1 != 0 {
-            unsafe { *cf.get_unchecked_mut(r1) = if c1 < 0 { -(l1 - 1) } else { l1 - 1 } };
-        }
-        if mask[2] != 0 && c2 != 0 {
-            unsafe { *cf.get_unchecked_mut(r2) = if c2 < 0 { -(l2 - 1) } else { l2 - 1 } };
-        }
-        if mask[3] != 0 && c3 != 0 {
-            unsafe { *cf.get_unchecked_mut(r3) = if c3 < 0 { -(l3 - 1) } else { l3 - 1 } };
+        // Select with fused costs, but round the distortion independently.
+        let cur = vmulq_f32(q, vbslq_f32(better, sq_dn, sq_l));
+        unsafe { vst1q_f32(dst_cur.as_mut_ptr().add(i), cur) };
+        // Apply the same comparison to all four signed coefficients.
+        let chosen = vbslq_s32(better, lower, lev);
+        let original = unsafe { vld1q_s32([c0, c1, c2, c3].as_ptr()) };
+        let signed = vbslq_s32(vcltq_s32(original, zero_i), vnegq_s32(chosen), chosen);
+        unsafe {
+            *cf.get_unchecked_mut(r0) = vgetq_lane_s32::<0>(signed);
+            *cf.get_unchecked_mut(r1) = vgetq_lane_s32::<1>(signed);
+            *cf.get_unchecked_mut(r2) = vgetq_lane_s32::<2>(signed);
+            *cf.get_unchecked_mut(r3) = vgetq_lane_s32::<3>(signed);
         }
         i += 4;
     }
 
-    for &rc32 in scan[i..n].iter() {
-        round_down_scalar_one(cf, tf, rc32 as usize, dc_q2, ac_q2, lambda);
+    for j in i..n {
+        (dst_cur[j], dst_zero[j]) =
+            round_down_scalar_one(cf, tf, scan[j] as usize, dc_q2, ac_q2, lambda);
     }
 }

@@ -277,6 +277,8 @@ impl Av2Encoder {
                     u: &tu,
                     v: &tv,
                 };
+                // Replay emits bytes only. Filtering uses the stitched pass-1 recon.
+                let _tsg = replay::TileSubencodeGuard::enter();
                 let cur = replay::DecisionCursor::new(&records[i]);
                 self.encode_444_core(
                     core_planes,

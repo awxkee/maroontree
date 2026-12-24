@@ -647,15 +647,63 @@ pub(crate) fn satd_sad_proxy_neon(
     (sad as u64) + ((satd as u64) >> 2)
 }
 
+#[target_feature(enable = "neon")]
+pub(crate) fn weighted_sse_neon(err: &[i32], w: usize, h: usize) -> f32 {
+    debug_assert!(err.len() >= w * h);
+    weighted_sse_tiles_neon(w, h, |y, x| {
+        load_i32x4(err[y * w + x..].first_chunk::<4>().unwrap())
+    })
+}
+
+/// Form the four errors at the DCT input, without writing an intermediate
+/// error block. Only full, 4-aligned blocks with a residual reach this path.
+#[target_feature(enable = "neon")]
+pub(crate) fn weighted_recon_neon<const DC: bool>(
+    src: crate::rd_sse::SrcBlock<'_>,
+    pred: &[i32],
+    resid: &[i32],
+    dc: i32,
+    maxv: i32,
+) -> f32 {
+    let (w, h) = (src.w(), src.h());
+    let stride = src.stride();
+    let data = src.data();
+    // Validate all four-lane reads once, including the last strided row.
+    assert!(w.is_multiple_of(4) && h.is_multiple_of(4));
+    let len = w.checked_mul(h).unwrap();
+    assert!(len <= resid.len() && (DC || len <= pred.len()));
+    let last = h.saturating_sub(1).checked_mul(stride).unwrap();
+    assert!(last.checked_add(w).unwrap() <= data.len());
+    let maxv = vdupq_n_s32(maxv);
+    let zero = vdupq_n_s32(0);
+    let dc = vdupq_n_s32(dc);
+    weighted_sse_tiles_neon(w, h, |y, x| {
+        // SAFETY: the tile loop supplies y < h and x + 4 <= w. The
+        // bounds above cover the packed rows and the strided source.
+        unsafe {
+            let i = y * w + x;
+            let p = if DC {
+                dc
+            } else {
+                vld1q_s32(pred.as_ptr().add(i))
+            };
+            let e = vld1q_s32(resid.as_ptr().add(i));
+            let recon = vminq_s32(maxv, vmaxq_s32(zero, vaddq_s32(p, e)));
+            let sample = vmovl_u16(vld1_u16(data.as_ptr().add(y * stride + x)));
+            vsubq_s32(vreinterpretq_s32_u32(sample), recon)
+        }
+    })
+}
+
 /// NEON `rd_sse::weighted_sse_scalar`: the four lanes carry four columns
 /// through the column DCT, then a lane-broadcast row DCT leaves coefficient
 /// (k, l) in lane l of row accumulator k. Fused multiply-adds, so the sum
 /// differs from the scalar kernel in the last bits.
+#[inline]
 #[target_feature(enable = "neon")]
-pub(crate) fn weighted_sse_neon(err: &[i32], w: usize, h: usize) -> f32 {
+fn weighted_sse_tiles_neon(w: usize, h: usize, load: impl Fn(usize, usize) -> int32x4_t) -> f32 {
     use crate::rd_sse::{WSSE_DCT4 as D, WSSE_WEIGHTS};
     debug_assert!(w.is_multiple_of(4) && h.is_multiple_of(4));
-    debug_assert!(err.len() >= w * h);
     unsafe {
         let basis: [float32x4_t; 4] = std::array::from_fn(|j| {
             let column: [f32; 4] = std::array::from_fn(|l| D[l][j]);
@@ -666,9 +714,8 @@ pub(crate) fn weighted_sse_neon(err: &[i32], w: usize, h: usize) -> f32 {
         let mut total = [vdupq_n_f32(0.0); 4];
         for r0 in (0..h).step_by(4) {
             for c0 in (0..w).step_by(4) {
-                let rows: [float32x4_t; 4] = std::array::from_fn(|i| {
-                    vcvtq_f32_s32(vld1q_s32(err[(r0 + i) * w + c0..][..4].as_ptr()))
-                });
+                let rows: [float32x4_t; 4] =
+                    std::array::from_fn(|i| vcvtq_f32_s32(load(r0 + i, c0)));
                 for (k, acc) in total.iter_mut().enumerate() {
                     let mut t = vmulq_n_f32(rows[0], D[k][0]);
                     t = vfmaq_n_f32(t, rows[1], D[k][1]);

@@ -113,11 +113,14 @@ impl EntropyTokens {
     /// no adaptation). Used by the trial-encode partition decision, so it
     /// must depend on nothing but the tokens and the decision snapshot.
     pub(crate) fn estimate_bits(&self, tables: &[Vec<u16>]) -> f32 {
+        self.estimate_from(tables, 0, 0.0)
+    }
+
+    fn estimate_from(&self, tables: &[Vec<u16>], start: usize, mut bits: f32) -> f32 {
         let q = crate::cost::cost_q_table();
         let mass_bits =
             |p: i32| q[p.clamp(1, 32768) as usize] as f32 * crate::cost::COST_Q_SCALE_INV;
-        let mut bits = 0.0f32;
-        for &token in &self.ops {
+        for &token in &self.ops[start..] {
             let tag = token & TOKEN_TAG_MASK;
             if tag == 0 || tag == TOKEN_NOUPDATE {
                 let cdf = ((token >> 8) & 0xffff) as usize;
@@ -127,12 +130,11 @@ impl EntropyTokens {
                 let f = ((token >> 1) & 0xffff) as i32;
                 bits += mass_bits(if token & 1 != 0 { f } else { 32768 - f });
             } else {
-                let cdf = ((token >> 1) & 0xffff) as usize;
+                let cdf = ((token >> 2) & 0xffff) as usize;
                 let top = token & 1 != 0;
-                bits += mass_bits(i32::from(crate::coeffs::gather_split_prob_icdf(
-                    &tables[cdf],
-                    top,
-                )));
+                let split = token & 2 != 0;
+                let p = i32::from(crate::coeffs::gather_split_prob_icdf(&tables[cdf], top));
+                bits += mass_bits(if split { p } else { 32768 - p });
             }
         }
         bits
@@ -304,10 +306,40 @@ impl OdEcEncoder {
         self.sink = true;
     }
 
+    /// Price newly captured symbols in stream order. Continuing the same
+    /// accumulator keeps the exact rounding of a single estimate_bits call.
+    pub(crate) fn semantic_bits_since(
+        &self,
+        tables: &[Vec<u16>],
+        cursor: &mut usize,
+        bits: f32,
+    ) -> f32 {
+        let tokens = self.semantic.as_ref().expect("semantic capture was not enabled");
+        let bits = tokens.estimate_from(tables, *cursor, bits);
+        *cursor = tokens.ops.len();
+        bits
+    }
+
     pub(crate) fn take_semantic(&mut self) -> EntropyTokens {
         self.semantic
             .take()
             .expect("semantic capture was not enabled")
+    }
+
+    /// A discard-only sink (e.g. CDF warmup) has no token stream.
+    pub(crate) fn is_semantic_sink(&self) -> bool {
+        self.sink && self.semantic.is_some()
+    }
+
+    /// Commit a nested trial captured with this sink's slot tags. The first
+    /// CDEF marker belongs to the whole superblock, including earlier siblings.
+    pub(crate) fn append_semantic(&mut self, tokens: &EntropyTokens) {
+        debug_assert!(self.sink);
+        let dst = self.semantic.as_mut().expect("semantic capture was not enabled");
+        if dst.cdef_point.is_none() {
+            dst.cdef_point = tokens.cdef_point.map(|p| dst.ops.len() as u32 + p);
+        }
+        dst.ops.extend_from_slice(&tokens.ops);
     }
 
     /// Apply an unresolved capture stream to this encoder and the packer's
@@ -774,6 +806,73 @@ mod tests {
             self.0 ^= self.0 >> 7;
             self.0 ^= self.0 << 17;
             self.0
+        }
+    }
+
+    #[test]
+    fn nested_semantic_capture_matches_direct_cdef_offsets() {
+        for parent_mark in [false, true] {
+            for child_mark in [None, Some(0), Some(1), Some(2)] {
+                let prefix = |enc: &mut OdEcEncoder| {
+                    enc.begin_semantic_sink();
+                    enc.encode_bool(true, 16384);
+                    if parent_mark {
+                        enc.trace_cdef_mark();
+                    }
+                    enc.encode_bool(false, 8192);
+                };
+                let child = |enc: &mut OdEcEncoder| {
+                    let mut cdf = [24000, 12000, 0, 7]; // tagged slot 7
+                    if child_mark == Some(0) {
+                        enc.trace_cdef_mark();
+                    }
+                    enc.encode_symbol(2, &mut cdf);
+                    if child_mark == Some(1) {
+                        enc.trace_cdef_mark();
+                    }
+                    enc.encode_symbol_noupdate(1, &cdf);
+                    if child_mark == Some(2) {
+                        enc.trace_cdef_mark();
+                    }
+                };
+                let mut enc = OdEcEncoder::new();
+                prefix(&mut enc);
+                child(&mut enc);
+                let direct = enc.take_semantic();
+
+                enc.begin_semantic_sink();
+                child(&mut enc);
+                let tokens = enc.take_semantic();
+                prefix(&mut enc);
+                enc.append_semantic(&tokens);
+                let nested = enc.take_semantic();
+                assert_eq!(nested.ops, direct.ops);
+                assert_eq!(nested.cdef_point, direct.cdef_point);
+            }
+        }
+    }
+
+    #[test]
+    fn gathered_partition_cost_matches_boolean() {
+        let mut enc = OdEcEncoder::new();
+        // Use distinct slots so reading the split bit as part of the slot
+        // changes the estimated mass. The last word holds the slot number.
+        let tables = vec![
+            vec![30000, 29000, 28000, 25000, 23000, 19000, 15000, 11000, 9000, 0, 0],
+            vec![32000, 31000, 30000, 20000, 15000, 12000, 8000, 6000, 3000, 0, 1],
+        ];
+        for table in &tables {
+            for top in [false, true] {
+                let p = crate::coeffs::gather_split_prob_icdf(table, top);
+                for split in [false, true] {
+                    enc.begin_semantic_sink();
+                    enc.encode_gathered_partition(top, split, table);
+                    let gathered = enc.take_semantic().estimate_bits(&tables);
+                    enc.begin_semantic_sink();
+                    enc.encode_bool(split, p);
+                    assert_eq!(gathered, enc.take_semantic().estimate_bits(&tables));
+                }
+            }
         }
     }
 

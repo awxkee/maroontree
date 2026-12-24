@@ -149,8 +149,7 @@ fn smooth_h_scalar(bs: usize, above: &[i32], left: &[i32], out: &mut [f32]) {
     }
 }
 
-/// Public SMOOTH dispatch: NEON (4-lane, MAC) on aarch64, scalar elsewhere. The
-/// NEON kernel is bit-exact to [`smooth_scalar`] (validated lane-for-lane).
+/// SMOOTH combines the vertical and horizontal predictors.
 pub(crate) fn smooth(bs: usize, above: &[i32], left: &[i32]) -> Vec<f32> {
     let mut out = vec![0f32; bs * bs];
     smooth_into(bs, above, left, &mut out);
@@ -177,6 +176,10 @@ pub(crate) fn smooth_v_into(bs: usize, above: &[i32], left: &[i32], out: &mut [f
             return unsafe { neon::smooth_v(bs, above, left, out) };
         }
     }
+    #[cfg(all(target_arch = "x86_64", feature = "avx"))]
+    if (bs == 4 || bs.is_multiple_of(8)) && std::is_x86_feature_detected!("avx2") {
+        return unsafe { smooth_axis_avx2::<true>(bs, above, left[bs], out) };
+    }
     smooth_v_scalar(bs, above, left, out)
 }
 
@@ -195,7 +198,76 @@ pub(crate) fn smooth_h_into(bs: usize, above: &[i32], left: &[i32], out: &mut [f
             return unsafe { neon::smooth_h(bs, above, left, out) };
         }
     }
+    #[cfg(all(target_arch = "x86_64", feature = "avx"))]
+    if (bs == 4 || bs.is_multiple_of(8)) && std::is_x86_feature_detected!("avx2") {
+        return unsafe { smooth_axis_avx2::<false>(bs, left, above[bs], out) };
+    }
     smooth_h_scalar(bs, above, left, out)
+}
+
+/// Vertical prediction interpolates each top sample toward bottom-left.
+/// Horizontal prediction interpolates each left sample toward top-right.
+#[cfg(all(target_arch = "x86_64", feature = "avx"))]
+#[target_feature(enable = "avx2")]
+fn smooth_axis_avx2<const VERTICAL: bool>(bs: usize, edge: &[i32], end: i32, out: &mut [f32]) {
+    use std::arch::x86_64::*;
+
+    let edge = &edge[..bs];
+    let w = &SM_WEIGHTS[smooth_scale(bs)][..bs];
+    let out = &mut out[..bs * bs];
+    let end = _mm256_set1_epi32(end);
+    let rnd = _mm256_set1_epi32(bs as i32 >> 1);
+    let shift = _mm_cvtsi32_si128(blk_size_log2(bs));
+    let blend = |sample, offset, weight| {
+        // Preserve the two separate rounding steps of the scalar predictor.
+        let product = _mm256_mullo_epi32(_mm256_sub_epi32(sample, end), offset);
+        let pred = _mm256_add_epi32(end, _mm256_sra_epi32(_mm256_add_epi32(product, rnd), shift));
+        let adjust = _mm256_mullo_epi32(_mm256_sub_epi32(sample, pred), weight);
+        let delta = _mm256_srai_epi32::<6>(_mm256_add_epi32(adjust, _mm256_set1_epi32(32)));
+        _mm256_cvtepi32_ps(_mm256_add_epi32(pred, delta))
+    };
+
+    if bs == 4 {
+        // Process two rows per vector, reading only four edge samples.
+        let pair = |a, b| _mm256_set_m128i(_mm_set1_epi32(b), _mm_set1_epi32(a));
+        let repeat =
+            |v: &[i32]| unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128(v.as_ptr().cast())) };
+        for (i, dst) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+            let y = 2 * i;
+            let pred = if VERTICAL {
+                let off = 3 - y as i32;
+                blend(repeat(edge), pair(off, off - 1), pair(w[y], w[y + 1]))
+            } else {
+                let off = _mm256_setr_epi32(3, 2, 1, 0, 3, 2, 1, 0);
+                blend(pair(edge[y], edge[y + 1]), off, repeat(w))
+            };
+            unsafe { _mm256_storeu_ps(dst.as_mut_ptr(), pred) };
+        }
+        return;
+    }
+
+    let lane = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+    let load = |v: &[i32; 8]| unsafe { _mm256_loadu_si256(v.as_ptr().cast()) };
+    for (y, row) in out.chunks_exact_mut(bs).enumerate() {
+        for (i, dst) in row.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+            let pred = if VERTICAL {
+                let off = _mm256_set1_epi32((bs - 1 - y) as i32);
+                blend(
+                    load(&edge.as_chunks::<8>().0[i]),
+                    off,
+                    _mm256_set1_epi32(w[y]),
+                )
+            } else {
+                let off = _mm256_sub_epi32(_mm256_set1_epi32((bs - 1 - 8 * i) as i32), lane);
+                blend(
+                    _mm256_set1_epi32(edge[y]),
+                    off,
+                    load(&w.as_chunks::<8>().0[i]),
+                )
+            };
+            unsafe { _mm256_storeu_ps(dst.as_mut_ptr(), pred) };
+        }
+    }
 }
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
@@ -400,4 +472,41 @@ pub(crate) fn build_refs(
     };
 
     (above, left, corner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn smooth_axes_match_scalar() {
+        for bs in [4, 8, 16, 32, 64] {
+            for max in [255, 1023, 4095] {
+                let mut above: Vec<i32> = (0..=bs).map(|x| (x as i32 * 731 + 1) & max).collect();
+                let mut left: Vec<i32> = (0..=bs).map(|y| (y as i32 * 543 + 7) & max).collect();
+                for (tr, bl) in [(0, max), (max, 0), (max / 3, max / 2)] {
+                    above[bs] = tr;
+                    left[bs] = bl;
+                    for vertical in [true, false] {
+                        let mut expected = vec![-1.0; bs * bs + 8];
+                        let mut actual = expected.clone();
+                        if vertical {
+                            smooth_v_scalar(bs, &above, &left, &mut expected);
+                            smooth_v_into(bs, &above[..bs], &left, &mut actual);
+                        } else {
+                            smooth_h_scalar(bs, &above, &left, &mut expected);
+                            smooth_h_into(bs, &above, &left[..bs], &mut actual);
+                        }
+                        for (i, (&a, &e)) in actual.iter().zip(&expected).enumerate() {
+                            assert_eq!(
+                                a.to_bits(),
+                                e.to_bits(),
+                                "bs={bs} max={max} vertical={vertical} i={i}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
