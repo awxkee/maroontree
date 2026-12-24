@@ -130,10 +130,8 @@ impl Av2Encoder {
         // CCSO band classification reads luma. The AV2 decoder classifies bands from the
         // POST-deblock, pre-CDEF luma. `recy` matches that byte-exactly when either the
         // luma deblock is inert (df_quant == 0, not signalled) OR the DF has been applied
-        // to recy before the CCSO block below. The whole-SB DF runs when
-        // `filter_active && !delta_q_present`, so on this path recy is correct post-deblock
-        // whenever (df_quant == 0) OR (!AQ). Gate CCSO to that exact-correctness condition
-        // (previously restricted to df_quant == 0 only, before real deblock existed). The
+        // to recy before the CCSO block below. The whole-SB path now deblocks with AQ on as
+        // well, but CCSO stays limited to the validated (df_quant == 0) OR (!AQ) cases. The
         // CCSO offset depends only on the luma-derived band, so luma-match is the sole
         // correctness requirement.
         let df_quant = {
@@ -141,9 +139,8 @@ impl Av2Encoder {
             ((qs + 4) >> 3) >> 6
         };
         let luma_deblock_active = self.tune.deblock && df_quant >= 1;
-        // recy is byte-exact post-deblock luma when the DF is applied (AQ off) or inert.
-        let recy_is_post_deblock = !luma_deblock_active || !enc.delta_q_present;
-        let ccso_ok = self.tune.ccso && self.base_q_idx != 0 && recy_is_post_deblock;
+        let ccso_luma_ok = !luma_deblock_active || !enc.delta_q_present;
+        let ccso_ok = self.tune.ccso && self.base_q_idx != 0 && ccso_luma_ok;
         enc.ccso_u_enable = ccso_ok;
         enc.ccso_v_enable = ccso_ok;
         enc.ccso_cols = pw / 64;
@@ -352,6 +349,10 @@ impl Av2Encoder {
         }
 
         let mut midx_grid = vec![0xff_u8; sb_cols * sb_rows];
+        // Deblock inputs: each SB's settled qindex (it carries across skipped SBs, like
+        // the decoder's `ts.last_qidx`) and the inter SBs that signal skip_txfm.
+        let mut sb_qidx = vec![self.base_q_idx as u16; sb_rows * sb_cols];
+        let mut skip_leaves: Vec<(usize, usize, usize, usize)> = Vec::new();
         // Adaptive-quantization reference: center the per-SB qindex delta on this
         // tile's mean log-activity so the deltas are zero-mean (flat SBs get finer
         // q, busy SBs coarser) without a net quantizer bias that would just trade
@@ -707,6 +708,8 @@ impl Av2Encoder {
                     false
                 });
                 if global_skip {
+                    sb_qidx[row * sb_cols + col] = aqs.current_qidx() as u16;
+                    skip_leaves.push((row * 16, col * 16, 16, 16));
                     continue;
                 }
                 // NEWMV residual (CORE 64x64): search every listed reference; MC
@@ -1295,6 +1298,10 @@ impl Av2Encoder {
                     false
                 });
                 if inter_residual {
+                    sb_qidx[row * sb_cols + col] = aqs.current_qidx() as u16;
+                    if core_skip_left == 1 {
+                        skip_leaves.push((row * 16, col * 16, 16, 16));
+                    }
                     continue;
                 }
                 outline_420_core(|| {
@@ -1908,6 +1915,7 @@ impl Av2Encoder {
                     v_has[row * sb_cols + col] = vcoeffs.iter().any(|&(_, l)| l != 0) as i32;
                     cfl_has[row * sb_cols + col] = cfl_choice.is_some() as i32;
                 });
+                sb_qidx[row * sb_cols + col] = aqs.current_qidx() as u16;
             }
         }
         // Real deblocking: apply the AV2 loop filter to the reconstruction so the
@@ -1915,9 +1923,8 @@ impl Av2Encoder {
         // input, and CCSO reads the decoder's post-deblock luma. Decoder order is
         // deblock -> (snapshot ext_rec_y) -> CDEF -> CCSO, so this runs before them.
         // Whole-SB path: synthesize one 64x64 luma leaf per SB (SPLIT tx -> 4x 32x32).
-        // Gated to AQ off here (uniform qindex); the partition path handles AQ.
         let filter_active = self.tune.deblock && df_quant >= 1;
-        if filter_active && !enc.delta_q_present {
+        if filter_active {
             let eff_dy = if self.tune.db_delta_y == i32::MIN {
                 if df_quant >= 5 { 0 } else { 1 }
             } else {
@@ -1929,7 +1936,6 @@ impl Av2Encoder {
                     leaves.push((r * 16, c * 16, 16usize, 16usize));
                 }
             }
-            let sb_qidx = vec![self.base_q_idx as u16; sb_rows * sb_cols];
             crate::av2::deblock::deblock_frame(crate::av2::deblock::FrameDeblock {
                 recy: &mut recy,
                 recu: &mut recu,
@@ -1950,7 +1956,7 @@ impl Av2Encoder {
                 sb_qidx: &sb_qidx,
                 leaves: &leaves,
                 chroma_leaves: &leaves,
-                skip_leaves: &[],
+                skip_leaves: &skip_leaves,
                 luma_tx_cap: (8, 8),
 
                 chroma_tx_cap: (8, 8),

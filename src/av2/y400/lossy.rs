@@ -132,45 +132,7 @@ impl Av2Encoder {
                 &mut db_sb_qidx,
                 decide_mode,
             );
-            // Real deblocking (monochrome, luma only). Leaves recorded during the walk.
-            let df_quant = {
-                let qs = quant::qstep(self.base_q_idx as u32) as i32;
-                ((qs + 4) >> 3) >> 6
-            };
-            if self.tune.deblock && df_quant >= 1 {
-                let eff_dy = if self.tune.db_delta_y == i32::MIN {
-                    if df_quant >= 5 { 0 } else { 1 }
-                } else {
-                    self.tune.db_delta_y
-                };
-                let mut empty: [f32; 0] = [];
-                let mut empty2: [f32; 0] = [];
-                deblock::deblock_frame(deblock::FrameDeblock {
-                    recy: &mut recy,
-                    recu: &mut empty,
-                    recv: &mut empty2,
-                    luma_stride: pw,
-                    chroma_stride: 0,
-                    width,
-                    height,
-                    ssx: 0,
-                    ssy: 0,
-                    has_chroma: false,
-                    chroma_deblock: false,
-                    bit_depth: self.bit_depth as u32,
-                    delta_y: eff_dy,
-                    delta_uv: 0,
-                    base_q: self.base_q_idx as u16,
-                    sb_cols,
-                    sb_qidx: &db_sb_qidx,
-                    leaves: &tx_leaves,
-                    chroma_leaves: &tx_leaves,
-                    skip_leaves: &[],
-                    luma_tx_cap: (8, 8),
-
-                    chroma_tx_cap: (8, 8),
-                });
-            }
+            self.deblock_400(&mut recy, frame, &tx_leaves, &db_sb_qidx);
             self.cdef_400(&mut enc, &mut recy, frame, cdef_pre);
             if self
                 .capture_recon
@@ -198,6 +160,8 @@ impl Av2Encoder {
             self.tune.vb_boost_only,
         )
         .with_dark_aq(self.tune.dark_aq);
+        let mut leaves = Vec::with_capacity(sb_rows * sb_cols);
+        let mut sb_qidx = Vec::with_capacity(sb_rows * sb_cols);
         for row in 0..sb_rows {
             for col in 0..sb_cols {
                 let sb_y = row * 64;
@@ -208,6 +172,8 @@ impl Av2Encoder {
                 }
                 let (sb_qstep, sb_resid_scale, _, _) =
                     aqs.per_sb(&mut enc, yp, pw, sb_y, sb_x, width, height);
+                leaves.push((row * 16, col * 16, 16, 16));
+                sb_qidx.push(aqs.current_qidx() as u16);
                 // Staged replay: capture/replay the whole-64 luma mode-search winner.
                 let replay_l = if let replay::DecideMode::Replay(cur) = &mut decide_mode {
                     cur.next_luma420()
@@ -287,6 +253,7 @@ impl Av2Encoder {
                 );
             }
         }
+        self.deblock_400(&mut recy, frame, &leaves, &sb_qidx);
         self.cdef_400(&mut enc, &mut recy, frame, cdef_pre);
         if self
             .capture_recon
@@ -295,6 +262,51 @@ impl Av2Encoder {
             enc.recon = vec![recy];
         }
         enc
+    }
+
+    /// Luma deblock of a monochrome reconstruction from its prediction leaves and
+    /// per-SB qindex, matching the decoder. A no-op when the filter is not signalled.
+    fn deblock_400(
+        &self,
+        recy: &mut [f32],
+        frame: Core400Frame<'_>,
+        leaves: &[(usize, usize, usize, usize)],
+        sb_qidx: &[u16],
+    ) {
+        let qs = quant::qstep(self.base_q_idx as u32) as i32;
+        let df_quant = ((qs + 4) >> 3) >> 6;
+        if !self.tune.deblock || df_quant < 1 {
+            return;
+        }
+        let delta_y = if self.tune.db_delta_y == i32::MIN {
+            if df_quant >= 5 { 0 } else { 1 }
+        } else {
+            self.tune.db_delta_y
+        };
+        deblock::deblock_frame(deblock::FrameDeblock {
+            recy,
+            recu: &mut [],
+            recv: &mut [],
+            luma_stride: frame.pw,
+            chroma_stride: 0,
+            width: frame.width,
+            height: frame.height,
+            ssx: 0,
+            ssy: 0,
+            has_chroma: false,
+            chroma_deblock: false,
+            bit_depth: self.bit_depth as u32,
+            delta_y,
+            delta_uv: 0,
+            base_q: self.base_q_idx as u16,
+            sb_cols: frame.pw / 64,
+            sb_qidx,
+            leaves,
+            chroma_leaves: leaves,
+            skip_leaves: &[],
+            luma_tx_cap: (8, 8),
+            chroma_tx_cap: (8, 8),
+        });
     }
 
     /// Per-block CDEF on a finished (post-deblock) monochrome reconstruction. Pass 2

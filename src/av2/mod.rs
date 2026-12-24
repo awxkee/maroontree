@@ -651,8 +651,11 @@ impl Av2Encoder {
         );
     }
 
+    /// SDP (and QM, which rides on it) is off without `chroma_split`: the whole-SB
+    /// 4:2:0 / 4:0:0 paths it selects implement neither, so signalling them desyncs
+    /// the decoder.
     pub(crate) fn sdp_still(&self) -> bool {
-        self.tune.sdp && self.still_rd() && self.base_q_idx != 0
+        self.tune.sdp && self.tune.chroma_split && self.still_rd() && self.base_q_idx != 0
     }
 
     /// QM levels `(luma, chroma)` for a frame of `layout`, `None` when off. QM rides
