@@ -34,15 +34,21 @@ fn skip_cones_match_direct_dependency_sum() {
     for (rows, cols) in [(1, 1), (1, 7), (8, 1), (4, 2), (13, 9)] {
         let grid = SkipCones::new(rows, cols);
         let own = |r: usize, c: usize| -> SkipStats {
-            std::array::from_fn(|i| std::array::from_fn(|j| std::array::from_fn(|k| {
-                ((r * 73 + c * 17 + i * 7 + j * 3 + k) % 29) as u32
-            })))
+            std::array::from_fn(|i| {
+                std::array::from_fn(|j| {
+                    std::array::from_fn(|k| ((r * 73 + c * 17 + i * 7 + j * 3 + k) % 29) as u32)
+                })
+            })
         };
         for row in 0..rows {
             for col in 0..cols {
                 let mut expected = [[[0; 2]; 13]; 5];
                 for r in 0..=row {
-                    let end = if r == row { col } else { cols.min(col + row - r + 1) };
+                    let end = if r == row {
+                        col
+                    } else {
+                        cols.min(col + row - r + 1)
+                    };
                     for c in 0..end {
                         skip_stats_add(&mut expected, &own(r, c));
                     }
@@ -61,7 +67,14 @@ fn medium_mono_keeps_8x8_leaves_despite_partition_floor() {
     let src = [vec![128; 32 * 32], vec![], vec![]];
     let tile = LossyTile::new(Chroma::Mono, 120, 8, 32, 32, &src, QmLevels::FLAT)
         .with_speed(Speed::Medium);
-    let n = Node { bl: 3, x8: 0, y8: 0, sz8: 2, thr: false, lhb: false };
+    let n = Node {
+        bl: 3,
+        x8: 0,
+        y8: 0,
+        sz8: 2,
+        thr: false,
+        lhb: false,
+    };
     assert!(matches!(
         tile.decide_node(&n, tile.node_kind(&n), None),
         NodeChoice::Part(Part16::Split)
@@ -104,7 +117,13 @@ fn chroma_shortlist_matches_exhaustive_ranking_including_ties() {
     for flat in [false, true] {
         let src = [4096, 1024, 1024].map(|len| {
             (0..len)
-                .map(|i| if flat { 128 } else { ((i * 53 + i / 7) % 256) as u16 })
+                .map(|i| {
+                    if flat {
+                        128
+                    } else {
+                        ((i * 53 + i / 7) % 256) as u16
+                    }
+                })
                 .collect::<Vec<u16>>()
         });
         let mut tile = LossyTile::new(Chroma::I420, 120, 8, 64, 64, &src, QmLevels::FLAT)
@@ -113,14 +132,31 @@ fn chroma_shortlist_matches_exhaustive_ranking_including_ties() {
         for w in [4, 8] {
             let mut all = Vec::new();
             for mode in V_PRED..=PAETH_PRED {
-                let radius = if (V_PRED..=VERT_LEFT_PRED).contains(&mode) { 3 } else { 0 };
+                let radius = if (V_PRED..=VERT_LEFT_PRED).contains(&mode) {
+                    3
+                } else {
+                    0
+                };
                 for delta in -radius..=radius {
                     let mut cost = 0u64;
                     for plane in 1..=2 {
                         let mut pred = [0i32; 64];
                         tile.k.intrapred.predict_nd_ad(
-                            mode, delta, &tile.ctx.recon[plane], 32, 8, 8, w, w, true, false,
-                            32, 32, tile.chroma_filter_type(16, 16), &mut pred[..w * w], 8,
+                            mode,
+                            delta,
+                            &tile.ctx.recon[plane],
+                            32,
+                            8,
+                            8,
+                            w,
+                            w,
+                            true,
+                            false,
+                            32,
+                            32,
+                            tile.chroma_filter_type(16, 16),
+                            &mut pred[..w * w],
+                            8,
                         );
                         let block = tile.src_blk(plane, 8, 8, w, w);
                         cost += tile.k.rd.satd_sad_proxy(block, &pred, w);
@@ -1002,8 +1038,8 @@ fn fast_screen_palette_codes_a_bilevel_block_without_residual() {
     for (i, v) in src[0].iter_mut().enumerate() {
         *v = if (i * i + i / 16) % 7 < 3 { 0 } else { 255 };
     }
-    let mut tile = LossyTile::new(Chroma::I444, 120, 8, 16, 16, &src, QmLevels::FLAT)
-        .with_speed(Speed::Fast);
+    let mut tile =
+        LossyTile::new(Chroma::I444, 120, 8, 16, 16, &src, QmLevels::FLAT).with_speed(Speed::Fast);
     assert!(!tile.try_palette());
     tile.cfg.screen_frame = true;
     let pick = tile.pick_luma16(0, 0, false, false);
@@ -1046,7 +1082,11 @@ fn coarse_contour_filter_scales_chroma_with_sample_spacing() {
             let transition = edge_cdef(q, 64, chroma).unwrap();
             assert_eq!(transition.params.strengths, [(15, 2, 12, 2)]);
         }
-        let uv = if chroma == Chroma::I420 { (7, 1) } else { (15, 2) };
+        let uv = if chroma == Chroma::I420 {
+            (7, 1)
+        } else {
+            (15, 2)
+        };
         for q in [104, 128, 255] {
             let coarse = edge_cdef(q, 64, chroma).unwrap();
             assert_eq!(coarse.params.strengths, [(15, 2, uv.0, uv.1)]);
@@ -1292,7 +1332,14 @@ fn whole32_trial_keeps_isolated_contours_and_respects_forced_partitions() {
 
 #[test]
 fn fine_contour_trials_preserve_straight_edges_and_chroma_choices() {
-    let node = Node { bl: 3, x8: 2, y8: 2, sz8: 2, thr: false, lhb: false };
+    let node = Node {
+        bl: 3,
+        x8: 2,
+        y8: 2,
+        sz8: 2,
+        thr: false,
+        lhb: false,
+    };
     for bd in [8, 10, 12] {
         let scale = 1u16 << (bd - 8);
         for (count, step, prune) in [(3, 17, false), (4, 16, false), (4, 17, true)] {
@@ -1307,7 +1354,11 @@ fn fine_contour_trials_preserve_straight_edges_and_chroma_choices() {
                 tile.ctx.aq.enabled = true;
                 tile.ctx.aq.base_q = 32;
                 let full = if chroma == Chroma::I422 { 3 } else { 4 };
-                let n = if prune && chroma == Chroma::I420 { 2 } else { full };
+                let n = if prune && chroma == Chroma::I420 {
+                    2
+                } else {
+                    full
+                };
                 assert_eq!(tile.trial_legs(&node, false).len(), n);
                 assert_eq!(tile.trial_legs(&node, true).len(), full - 1);
                 tile.ctx.aq.base_q = 120;
@@ -1326,7 +1377,10 @@ fn fine_contour_trials_preserve_straight_edges_and_chroma_choices() {
                 tile.ctx.aq.enabled = true;
                 tile.ctx.aq.base_q = 32;
                 assert!(!tile.prune_contour_trial(16, 16, 16));
-                assert_eq!(tile.prune_contour_trial(0, 0, 32), step == 96 && chroma != Chroma::I422);
+                assert_eq!(
+                    tile.prune_contour_trial(0, 0, 32),
+                    step == 96 && chroma != Chroma::I422
+                );
                 tile.cfg.screen_frame = true;
                 assert!(!tile.prune_contour_trial(0, 0, 32));
                 tile.cfg.screen_frame = false;
@@ -1449,7 +1503,12 @@ fn tx4_trials_price_progressive_contexts_and_restore_them_even_on_early_exit() {
     let bits = corner + edge + edge + inside;
     let depth = tile.tx_depth_bits(0, 0, 8, 8, 1);
     let tie = rd_cost_i64(0, mlam, bits + depth);
-    for bound in [0.0, rd_cost_i64(0, mlam, corner + edge + depth), tie, tie.next_up()] {
+    for bound in [
+        0.0,
+        rd_cost_i64(0, mlam, corner + edge + depth),
+        tie,
+        tie.next_up(),
+    ] {
         let result = tile.split4tx_try(0, 0, DC_PRED, 0, false, false, lam, mlam, bound);
         assert_eq!(result.is_some(), bound > tie);
         if let Some((_, _, sse, rate, _)) = result {
