@@ -314,7 +314,10 @@ impl OdEcEncoder {
         cursor: &mut usize,
         bits: f32,
     ) -> f32 {
-        let tokens = self.semantic.as_ref().expect("semantic capture was not enabled");
+        let tokens = self
+            .semantic
+            .as_ref()
+            .expect("semantic capture was not enabled");
         let bits = tokens.estimate_from(tables, *cursor, bits);
         *cursor = tokens.ops.len();
         bits
@@ -335,7 +338,10 @@ impl OdEcEncoder {
     /// CDEF marker belongs to the whole superblock, including earlier siblings.
     pub(crate) fn append_semantic(&mut self, tokens: &EntropyTokens) {
         debug_assert!(self.sink);
-        let dst = self.semantic.as_mut().expect("semantic capture was not enabled");
+        let dst = self
+            .semantic
+            .as_mut()
+            .expect("semantic capture was not enabled");
         if dst.cdef_point.is_none() {
             dst.cdef_point = tokens.cdef_point.map(|p| dst.ops.len() as u32 + p);
         }
@@ -858,8 +864,12 @@ mod tests {
         // Use distinct slots so reading the split bit as part of the slot
         // changes the estimated mass. The last word holds the slot number.
         let tables = vec![
-            vec![30000, 29000, 28000, 25000, 23000, 19000, 15000, 11000, 9000, 0, 0],
-            vec![32000, 31000, 30000, 20000, 15000, 12000, 8000, 6000, 3000, 0, 1],
+            vec![
+                30000, 29000, 28000, 25000, 23000, 19000, 15000, 11000, 9000, 0, 0,
+            ],
+            vec![
+                32000, 31000, 30000, 20000, 15000, 12000, 8000, 6000, 3000, 0, 1,
+            ],
         ];
         for table in &tables {
             for top in [false, true] {
