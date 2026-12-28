@@ -366,13 +366,34 @@ impl IntrabcIndex {
     }
 }
 
+const INTRABC_MAX_DV: usize = 2047;
+const INTRABC_DELAY_SB64: usize = 4; // 256 px
+
+/// Inclusive origin rows worth searching for an exact copy. A reference
+/// ending in superblock r must satisfy r + delay < current in raster order.
+/// Extra chroma taps can only restrict the range further.
+#[inline]
+pub(crate) fn intrabc_search_rows(
+    px: usize,
+    py: usize,
+    size: usize,
+    tile_w: usize,
+) -> Option<std::ops::RangeInclusive<usize>> {
+    let cols = tile_w.div_ceil(64);
+    let current = (py / 64) * cols + px / 64;
+    let last = current.checked_sub(INTRABC_DELAY_SB64 + 1)?;
+    let min_y = py.saturating_sub(INTRABC_MAX_DV);
+    let max_y = (last / cols + 1) * 64 - size;
+    (min_y <= max_y).then_some(min_y..=max_y)
+}
+
 /// libaom `is_mv_valid` for an IntraBC DV: each component strictly inside
 /// (MV_LOW, MV_UPP) = +-2^14 eighth-pels, i.e. under 2048 px. dav1d never
 /// checks it; aomdec rejects the frame ("Invalid intrabc dv"). Reachable on
 /// frames wider or taller than 2048 px when a repeat lies that far away.
 #[inline]
 pub(crate) fn intrabc_dv_in_range(px: usize, py: usize, rx: usize, ry: usize) -> bool {
-    px.abs_diff(rx) < 2048 && py.abs_diff(ry) < 2048
+    px.abs_diff(rx) <= INTRABC_MAX_DV && py.abs_diff(ry) <= INTRABC_MAX_DV
 }
 
 pub(crate) fn intrabc_dv_conformant(
@@ -397,17 +418,16 @@ pub(crate) fn intrabc_dv_conformant_rect(
     eh: usize,
     tile_w: usize,
 ) -> bool {
-    const DELAY_SB64: usize = 4; // 256 px
     let (active_row, active_col) = (py / 64, px / 64);
     let (src_row, src_col) = ((ry + eh - 1) / 64, (rx + ew - 1) / 64);
     // `((mi_cols - 1) >> 4) + 1` == ceil over the 8-px-aligned width == this.
     let total_sb64_per_row = tile_w.div_ceil(64);
-    if src_row * total_sb64_per_row + src_col + DELAY_SB64
+    if src_row * total_sb64_per_row + src_col + INTRABC_DELAY_SB64
         >= active_row * total_sb64_per_row + active_col
     {
         return false;
     }
-    src_row <= active_row && src_col + DELAY_SB64 < active_col + 5 * (active_row - src_row)
+    src_row <= active_row && src_col + INTRABC_DELAY_SB64 < active_col + 5 * (active_row - src_row)
 }
 
 /// Find an exact block match in the portion of the tile that AV1 has decoded.
@@ -5131,6 +5151,31 @@ mod tests {
 
     /// 10- and 12-bit mono lossless must encode without panicking and stay
     /// deterministic (the `base` pivot is `1<<(bd-1)`).
+    #[test]
+    fn intrabc_search_rows_cover_every_conformant_origin() {
+        assert_eq!(intrabc_search_rows(256, 0, 8, 640), None);
+        assert_eq!(intrabc_search_rows(320, 0, 8, 640), Some(0..=56));
+        assert_eq!(intrabc_search_rows(0, 2048, 16, 640), Some(1..=2032));
+        for w in [64, 200, 320, 776] {
+            for px in (0..w).step_by(64) {
+                for py in [0, 64, 192, 2040, 2048, 2120] {
+                    for size in [8, 16, 32, 64] {
+                        let rows = intrabc_search_rows(px, py, size, w);
+                        for ry in 0..=py + 64 {
+                            // Column zero and no extra tap are the least
+                            // restrictive case for any origin on this row.
+                            if intrabc_dv_in_range(px, py, 0, ry)
+                                && intrabc_dv_conformant(px, py, 0, ry, size, w)
+                            {
+                                assert!(rows.as_ref().unwrap().contains(&ry));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn mono_lossless_highbd_runs() {
         let (w, h) = (64usize, 64usize);

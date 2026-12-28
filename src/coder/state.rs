@@ -275,11 +275,11 @@ struct RateModel {
     /// one entry per map cell, and the triple-Vec `cdf_cost` pointer chase was
     /// the walk's hottest load. Values are exactly `cdf_cost(..)`, so sums are
     /// bit-identical. The map CDFs are pinned for the tile.
-    #[allow(clippy::type_complexity)]
-    pal_y_cost: std::cell::RefCell<Option<Box<[[[f32; 8]; 5]; 7]>>>,
+    pal_y_cost: std::cell::OnceCell<Box<PaletteMapCosts>>,
     /// `palette_uv_color` counterpart of `pal_y_cost` (UV map Viterbi).
-    #[allow(clippy::type_complexity)]
-    pal_uv_cost: std::cell::RefCell<Option<Box<[[[f32; 8]; 5]; 7]>>>,
+    pal_uv_cost: std::cell::OnceCell<Box<PaletteMapCosts>>,
+    /// UV rate estimation follows the active decision CDFs after warm-up.
+    pal_uv_rate: std::cell::OnceCell<Box<PaletteMapCosts>>,
     /// Snapshot `pal_y_cost` is built from: the FRAME-INITIAL decision CDFs,
     /// captured on the first `switch_decision_cdfs` (None until then, when
     /// `dec_cdfs` still is that snapshot). Pinned so that every worker and the
@@ -307,10 +307,22 @@ struct RateModel {
 /// Keep separate U/V costs for zero-alpha CfL and the 64x64 parent.
 #[derive(Clone, Copy)]
 struct ChromaProxy {
+    /// Local variance multiplier for this block's luma footprint.
+    weight: f32,
     preds: [i32; 2],
     planes: [f32; 2],
     dc: f32,
     refined: Option<f32>,
+}
+
+impl ChromaProxy {
+    fn cost(&self, refine: bool) -> f32 {
+        if refine {
+            self.refined.expect("refinement requested")
+        } else {
+            self.dc
+        }
+    }
 }
 
 /// Decision memos. Interior-mutable so `&self` decision paths can fill them;
@@ -327,6 +339,8 @@ struct Memo {
     /// Optimal unsnapped centers depend only on the source rectangle. Unlike
     /// palette rate estimates, these survive any neighbor or lambda change.
     palette_centers: std::cell::RefCell<HashMap<(usize, usize, usize, usize), PaletteCenterSets>>,
+    /// The partition proxy and final search can request identical luma maps.
+    palette_maps: PaletteMapCache,
     /// Palette estimates depend on the current neighbors and lambda for
     /// every frame where the partition search considers palettes.
     #[allow(clippy::type_complexity)]

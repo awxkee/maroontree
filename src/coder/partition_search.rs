@@ -31,17 +31,27 @@
 /// `cf[..64]`, second in `cf[64..]`), see [`rect_half_offset`].
 const RECT_SPLIT_TXTP: usize = 7;
 
-/// A rect16 leaf's luma winner: (mode, angle delta, prediction, residual,
-/// coefficients, palette, filter-intra mode).
-type RectLumaWin = (
-    usize,
-    i32,
-    [i32; 128],
-    [i32; 128],
-    [i32; 128],
-    Option<LossyLumaPalette>,
-    Option<FilterIntraMode>,
-);
+/// Keep the winning transform's reconstruction and coefficient price.
+/// The mode search, transform trials and partition estimate all use the
+/// same prediction and entropy context, but add different syntax costs.
+struct RectTx {
+    txtp: usize,
+    cf: [i32; 128],
+    rr: [i32; 128],
+    sse: i64,
+    bits: f32,
+}
+
+struct RectLumaWin {
+    mode: usize,
+    delta: i32,
+    pred: [i32; 128],
+    resid: [i32; 128],
+    dct: RectTx,
+    palette: Option<LossyLumaPalette>,
+    palette_bits: f32,
+    filter: Option<FilterIntraMode>,
+}
 
 /// Luma offset of half `i` of a rect16 leaf: HORZ halves sit side by side,
 /// VERT halves are stacked. Decode order is half 0 then half 1.
@@ -89,6 +99,8 @@ fn inv_rect_luma_128(
     vert: bool,
     txtp: usize,
 ) -> [i32; 128] {
+    // Only the test reference reconstructs the halves a second time.
+    #[cfg(test)]
     if txtp == RECT_SPLIT_TXTP {
         let mut out = [0i32; 128];
         for i in 0..2 {
@@ -163,12 +175,18 @@ fn palette_proxy_finalists() -> usize {
     crate::tuning::get().palette_proxy_finalists.min(3)
 }
 
-fn proxy_mode_beam_len(speed: Speed, _dim: usize) -> usize {
-    match speed {
-        Speed::Fast => 1,
-        Speed::Medium => 2,
-        Speed::Slow | Speed::ExtraSlow => 2,
+/// A group shares one transform, but each mode still has its own syntax
+/// and transform-type prices. Keep the first minimum in shortlist order.
+#[inline]
+fn cheapest_luma_mode(group: &[usize], price: impl Fn(usize) -> f32) -> (f32, usize) {
+    let mut best = (price(group[0]), group[0]);
+    for &mode in &group[1..] {
+        let cost = price(mode);
+        if cost < best.0 || best.0.is_nan() {
+            best = (cost, mode);
+        }
     }
+    best
 }
 
 struct Luma16BeamCandidate {
@@ -206,99 +224,31 @@ impl<'a> LossyTile<'a> {
         have_tr: bool,
         have_bl: bool,
         pred: &mut [i32; N],
-    ) -> FixedList<usize, 13> {
-        // Slow 4:4:4 keeps a FIXED {DC, PAETH} pair (see the note below), so
-        // the SATD ranking would only be thrown away; return before paying
-        // for eleven predictions + proxies. Callers regenerate the winners'
-        // predictions themselves, so `pred` need not be filled.
-        if proxy_mode_beam_len(self.cfg.speed, dim) < 3
-            && self.cfg.speed.at_least_slow()
-            && !self.cfg.is_420()
-            && !self.cfg.is_422()
-        {
-            let mut keep = FixedList::new(DC_PRED);
-            keep.push(DC_PRED);
-            keep.push(PAETH_PRED);
-            return keep;
+    ) -> LumaShortlist {
+        // Slow and ExtraSlow use a fixed pair on 4:4:4 and monochrome.
+        if self.cfg.speed.at_least_slow() && !self.cfg.is_420() && !self.cfg.is_422() {
+            let mut modes = FixedList::new(DC_PRED);
+            modes.push(DC_PRED);
+            modes.push(PAETH_PRED);
+            return LumaShortlist {
+                modes,
+                flat: self
+                    .uniform_luma_reference(px, py, dim, dim, have_tr, have_bl)
+                    .is_some(),
+            };
         }
-        let mut ranked = FixedList::<(u64, usize), 13>::new((0, DC_PRED));
-        for &m in nd_modes() {
-            if m == DC_PRED {
-                let d = self.k.intrapred.dc_pred(&self.ctx.recon[0], self.cfg.w, px, py, dim, dim, self.cfg.bd as i32);
-                pred.fill(d);
-            } else {
-                self.k.intrapred.predict_nd(
-                    m,
-                    &self.ctx.recon[0],
-                    self.cfg.w,
-                    px,
-                    py,
-                    dim,
-                    dim,
-                    have_tr,
-                    have_bl,
-                    self.cfg.w,
-                    self.cfg.h,
-                    self.luma_filter_type(px, py),
-                    pred,
-                    self.cfg.bd,
-                );
-            }
-            let score = self.k.rd.satd_sad_proxy(self.src_blk(0, px, py, dim, dim), pred, dim);
-            ranked.push((score, m));
-        }
-        ranked
-            .as_mut_slice()
-            .sort_unstable_by_key(|&(score, mode)| (score, mode));
-        let beam_len = proxy_mode_beam_len(self.cfg.speed, dim);
-        // Relative SATD cutoff (see `rank_luma_modes`): drop dead-end
-        // candidates immediately instead of running the full pipeline.
-        let t = 0;
-        let best = ranked.first().map_or(0, |&(c, _)| c);
-        let alive = |score: u64| t == 0 || score * 100 <= best * t;
-        if beam_len < 3 {
-            // The Slow branch used to return a fixed {DC, PAETH} pair for
-            // every format, discarding the SATD ranking above (external
-            // review 2026-07-27, finding 2). Ranked keep measured: 420 mid
-            // -0.23 / 422 -0.11..-0.14, but 444 +0.39/+0.41 — the fixed
-            // anchors are load-bearing at 444 and stay.
-            if self.cfg.speed.at_least_slow() && !self.cfg.is_420() && !self.cfg.is_422() {
-                let mut keep = FixedList::new(DC_PRED);
-                keep.push(DC_PRED);
-                keep.push(PAETH_PRED);
-                return keep;
-            }
-            let mut keep = FixedList::new(DC_PRED);
-            for (i, &(score, mode)) in ranked.iter().enumerate() {
-                if i != 0 && !alive(score) {
-                    break;
-                }
-                keep.push(mode);
-                if keep.len() == beam_len {
-                    break;
-                }
-            }
-            return keep;
-        }
-        let mut keep = FixedList::new(DC_PRED);
-        keep.push(DC_PRED);
-        keep.push(SMOOTH_PRED);
-        keep.push(PAETH_PRED);
-        if beam_len == keep.len() {
-            return keep;
-        }
-        for &(score, mode) in ranked.iter() {
-            if !alive(score) {
-                break;
-            }
-            if !keep.contains(&mode) {
-                keep.push(mode);
-                if keep.len() == beam_len {
-                    break;
-                }
-            }
-        }
-        keep
+        let budget = if self.cfg.speed == Speed::Fast { 1 } else { 2 };
+        self.rank_luma_with_scratch::<true>(
+            nd_modes(),
+            px,
+            py,
+            dim,
+            dim,
+            have_tr,
+            have_bl,
+            budget,
+            pred,
+        )
     }
 
     /// 16x16 angle-delta candidates: the two SATD-ranked deltas (shipped) or
@@ -349,6 +299,20 @@ impl<'a> LossyTile<'a> {
         out
     }
 
+    /// A candidate must beat the incumbent before adding nonnegative
+    /// mode syntax. Round the remaining budget outward to cover f32
+    /// subtraction and division. Preserve unbounded trials when tuning
+    /// would tighten the coefficient walk's limit. Joint luma/chroma
+    /// shortlists still need the full price of losing luma trials.
+    #[inline]
+    fn partition_rate_limit(&self, best: f32, distortion: f32, mlam: f32) -> f32 {
+        if mlam > 0.0 && crate::tuning::rate_bound_slack(self.cfg.speed) >= 1.0 {
+            ((best - distortion).next_up() / mlam).next_up()
+        } else {
+            f32::INFINITY
+        }
+    }
+
     fn rd_cost_square(
         &self,
         px: usize,
@@ -393,14 +357,7 @@ impl<'a> LossyTile<'a> {
                             &self.palette_map_opts_proxy(),
                         );
                         let mut pred = self.sbuf_i1024();
-                        palette_pred(
-                            &mut pred[..dim * dim],
-                            dim,
-                            &p.colors,
-                            &p.packed_map,
-                            dim,
-                            dim,
-                        );
+                        p.predict(&mut pred[..dim * dim]);
                         // Residual left uncoded: an upper bound on the emitter's
                         // cost (which additionally codes the residual when it pays).
                         let dist = self.luma_partition_distortion(
@@ -441,9 +398,9 @@ impl<'a> LossyTile<'a> {
                     let mut pred = self.sbuf_i64();
                     self.proxy_mode_beam::<64>(px, py, 8, have_tr, have_bl, &mut pred)
                 };
-                let modes = &beam;
                 let scan = &SCAN_8X8;
-                for &m in modes {
+                for group in beam.groups(true) {
+                    let m = group[0];
                     let mut pred = [0i32; 64];
                     if m == DC_PRED {
                         let d = self.k.intrapred.dc_pred_8x8(&self.ctx.recon[0], self.cfg.w, px, py, self.cfg.bd as i32);
@@ -494,9 +451,15 @@ impl<'a> LossyTile<'a> {
                         0,
                         &rr[..],
                     );
-                    let bits =
-                        self.luma_bits(&cf, rate_scan, 8, px, py, m, 1) + self.mode_bits(px, py, m);
-                    let cost = crate::partition_rd::rd_cost(distortion, mlam, bits);
+                    let limit = self.partition_rate_limit(best, distortion, mlam);
+                    if limit < 0.0 {
+                        continue;
+                    }
+                    let (cost, m) = cheapest_luma_mode(group, |m| {
+                        let bits = self.luma_bits_bounded(&cf, rate_scan, 8, px, py, m, 1, limit)
+                            + self.mode_bits(px, py, m);
+                        crate::partition_rd::rd_cost(distortion, mlam, bits)
+                    });
                     if cost < best {
                         best = cost;
                         win = Some((m, pred, resid));
@@ -587,7 +550,11 @@ impl<'a> LossyTile<'a> {
                             0,
                             &rr[..],
                         );
-                        let b = self.luma_bits(&cf, rate_scan, 8, px, py, m, txtp)
+                        let limit = self.partition_rate_limit(best, d, mlam);
+                        if limit < 0.0 {
+                            continue;
+                        }
+                        let b = self.luma_bits_bounded(&cf, rate_scan, 8, px, py, m, txtp, limit)
                             + self.mode_bits(px, py, m);
                         best = best.min(crate::partition_rd::rd_cost(d, mlam, b));
                     }
@@ -600,7 +567,6 @@ impl<'a> LossyTile<'a> {
                     let mut pred = self.sbuf_i256();
                     self.proxy_mode_beam::<256>(px, py, 16, have_tr, have_bl, &mut pred)
                 };
-                let modes = &beam;
                 let scan = &SCAN_16X16;
                 #[allow(clippy::type_complexity)]
                 let mut joint_beam: [Option<(
@@ -610,7 +576,8 @@ impl<'a> LossyTile<'a> {
                     SBuf<[i32; 256]>,
                     SBuf<[i32; 256]>,
                 )>; JOINT_LARGE_BEAM] = std::array::from_fn(|_| None);
-                for &m in modes {
+                for group in beam.groups(!coupled) {
+                    let m = group[0];
                     let mut pred = self.sbuf_i256();
                     if m == DC_PRED {
                         let d = self.k.intrapred.dc_pred_16x16(&self.ctx.recon[0], self.cfg.w, px, py, self.cfg.bd as i32);
@@ -661,9 +628,19 @@ impl<'a> LossyTile<'a> {
                         0,
                         &rr[..],
                     );
-                    let bits =
-                        self.luma_bits(&cf, rate_scan, 16, px, py, m, 1) + self.mode_bits(px, py, m);
-                    let cost = crate::partition_rd::rd_cost(distortion, mlam, bits);
+                    let limit = if coupled {
+                        f32::INFINITY
+                    } else {
+                        self.partition_rate_limit(best, distortion, mlam)
+                    };
+                    if limit < 0.0 {
+                        continue;
+                    }
+                    let (cost, m) = cheapest_luma_mode(group, |m| {
+                        let bits = self.luma_bits_bounded(&cf, rate_scan, 16, px, py, m, 1, limit)
+                            + self.mode_bits(px, py, m);
+                        crate::partition_rd::rd_cost(distortion, mlam, bits)
+                    });
                     if cost < best {
                         best = cost;
                         if !coupled {
@@ -784,9 +761,20 @@ impl<'a> LossyTile<'a> {
                         0,
                         &rr[..],
                     );
-                    let b = self.luma_bits(&cf, rate_scan, 16, px, py, m, ADST_ADST_TX16_IDX)
-                        + self.mode_bits(px, py, m);
-                    best = best.min(crate::partition_rd::rd_cost(d, mlam, b));
+                    let limit = self.partition_rate_limit(best, d, mlam);
+                    if limit >= 0.0 {
+                        let b = self.luma_bits_bounded(
+                            &cf,
+                            rate_scan,
+                            16,
+                            px,
+                            py,
+                            m,
+                            ADST_ADST_TX16_IDX,
+                            limit,
+                        ) + self.mode_bits(px, py, m);
+                        best = best.min(crate::partition_rd::rd_cost(d, mlam, b));
+                    }
                 }
             }
             32 => {
@@ -796,7 +784,6 @@ impl<'a> LossyTile<'a> {
                     let mut pred = self.sbuf_i1024();
                     self.proxy_mode_beam::<1024>(px, py, 32, have_tr, have_bl, &mut pred)
                 };
-                let modes = &beam;
                 let scan = &SCAN_32X32;
                 #[allow(clippy::type_complexity)]
                 let mut joint_beam: [Option<(
@@ -805,7 +792,8 @@ impl<'a> LossyTile<'a> {
                     SBuf<[i32; 1024]>,
                     SBuf<[i32; 1024]>,
                 )>; JOINT_LARGE_BEAM] = std::array::from_fn(|_| None);
-                for &m in modes {
+                for group in beam.groups(!coupled) {
+                    let m = group[0];
                     let mut pred = self.sbuf_i1024();
                     if m == DC_PRED {
                         let d = self.k.intrapred.dc_pred_32x32(&self.ctx.recon[0], self.cfg.w, px, py, self.cfg.bd as i32);
@@ -856,9 +844,19 @@ impl<'a> LossyTile<'a> {
                         0,
                         &rr[..],
                     );
-                    let bits =
-                        self.luma_bits(&cf, rate_scan, 32, px, py, m, 0) + self.mode_bits(px, py, m);
-                    let cost = crate::partition_rd::rd_cost(distortion, mlam, bits);
+                    let limit = if coupled {
+                        f32::INFINITY
+                    } else {
+                        self.partition_rate_limit(best, distortion, mlam)
+                    };
+                    if limit < 0.0 {
+                        continue;
+                    }
+                    let coef_bits = self.luma_bits_bounded(&cf, rate_scan, 32, px, py, m, 0, limit);
+                    let (cost, m) = cheapest_luma_mode(group, |m| {
+                        let bits = coef_bits + self.mode_bits(px, py, m);
+                        crate::partition_rd::rd_cost(distortion, mlam, bits)
+                    });
                     if cost < best {
                         best = cost;
                     }
@@ -934,7 +932,6 @@ impl<'a> LossyTile<'a> {
             return crate::partition_rd::rd_cost(dist, mlam, bits);
         }
         let (w, h) = if vert { (8usize, 16usize) } else { (16, 8) };
-        let scan: &[u32] = if vert { &SCAN_8X16 } else { &SCAN_16X8 };
         // Use the baseline DC/DCT representation for partition staging. The
         // selected partition receives the unchanged full mode/transform
         // refinement in its emitter; doing both here duplicated winner work.
@@ -942,7 +939,16 @@ impl<'a> LossyTile<'a> {
         // The mode / TX selection inside the leaf is a wSSE decision
         // (`lambda_d`); only the returned leaf is priced on SATD with `mlam`.
         let lam_d = self.lambda_d() * prdo;
-        let (y_mode, y_delta, pred, resid, cf, rpal, rfi) = self.rect16_luma_mode_search(
+        let RectLumaWin {
+            mode: y_mode,
+            delta: y_delta,
+            pred,
+            resid,
+            dct,
+            palette: rpal,
+            palette_bits,
+            filter: rfi,
+        } = self.rect16_luma_mode_search(
             px,
             py,
             vert,
@@ -954,9 +960,9 @@ impl<'a> LossyTile<'a> {
             rect_dec_refine(),
         );
         let tx_mode = filter_intra_tx_mode(rfi, y_mode);
-        let (txtp, cf) = self.rect_leaf_tx_trial(
+        let tx = self.rect_leaf_tx_trial(
             &resid,
-            &cf,
+            dct,
             &pred,
             px,
             py,
@@ -968,7 +974,6 @@ impl<'a> LossyTile<'a> {
             rpal.is_some(),
             self.rect_split_allowed() && rfi.is_none() && (crate::tuning::get().rect_full_modes || Self::rect_tbfree(y_mode, y_delta)),
         );
-        let rr = inv_rect_luma_128(&self.k.idct, &cf, &self.ctx.quant, vert, txtp);
         let distortion = self.luma_partition_distortion(
             px,
             py,
@@ -977,7 +982,7 @@ impl<'a> LossyTile<'a> {
             self.ctx.quant.ac_q() as f32,
             &pred[..],
             0,
-            &rr[..],
+            &tx.rr,
         );
         let (bx4, by4) = (px / 4, py / 4);
         let yctx = INTRA_MODE_CTX[self.ctx.a_mode[bx4] as usize] * 5
@@ -986,20 +991,14 @@ impl<'a> LossyTile<'a> {
         if (V_PRED..=VERT_LEFT_PRED).contains(&y_mode) {
             bits += cdf_cost(&self.dcdf().angle_delta[y_mode - V_PRED], 3);
         }
-        if let Some(p) = rpal.as_ref() {
-            bits += self.palette_rate_bits(px, py, p);
+        if rpal.is_some() {
+            bits += palette_bits;
         }
         if let Some(f) = rfi {
             bits += cdf_cost(&self.dcdf().filter_intra[av1_block_size_index(w, h)], 1)
                 + cdf_cost(&self.dcdf().filter_intra_mode, f as usize);
         }
-        bits += if txtp == 2 || txtp == 3 {
-            self.luma_rect_bits_1d(&cf, w, txtp == 2, px, py, tx_mode)
-        } else if txtp == RECT_SPLIT_TXTP {
-            self.rect_split_bits(&cf, vert, px, py, y_mode)
-        } else {
-            self.luma_rect_bits(&cf, scan, w, h, px, py, tx_mode, txtp)
-        };
+        bits += tx.bits;
         self.memo.rect_leaf_cache
             .borrow_mut()
             .insert(key, (epoch, distortion, bits));
@@ -1086,10 +1085,6 @@ impl<'a> LossyTile<'a> {
         PAETH_PRED,
     ];
 
-    /// Mode search for a rectangular luma leaf. `refine=false` selects the
-    /// decision-stage DC/DCT proxy; emitters pass `true` and retain the full
-    /// mode beam. Returns mode, prediction, residual, and DCT coefficients.
-    #[allow(clippy::too_many_arguments)]
     /// Decoder-exact (`have_tr`, `have_bl`) of a rect16 leaf, dav1d
     /// `init_edges` / `decode_sb`: HORZ top = (node tr, true), HORZ bottom =
     /// (false, node bl), VERT left = (true, node bl), VERT right = (node tr,
@@ -1127,6 +1122,9 @@ impl<'a> LossyTile<'a> {
             || m == D157_PRED
     }
 
+    /// Pick a rectangular luma mode and retain its DCT evaluation. The
+    /// partition proxy can restrict the ordinary modes to DC while still
+    /// testing palette predictors on screen frames.
     #[allow(clippy::too_many_arguments)]
     fn rect16_luma_mode_search(
         &self,
@@ -1267,39 +1265,41 @@ impl<'a> LossyTile<'a> {
             None
         };
 
-        let mut best = (
-            f32::INFINITY,
-            DC_PRED,
-            [0i32; 128],
-            [0i32; 128],
-            [0i32; 128],
-            0i32,
-        );
-        let mut best_sse = i64::MAX;
-        for &(_, m, d) in &cands[..modes.len().min(3)] {
-            let mut pred = [0i32; 128];
-            predict(m, d, dc, &mut pred);
+        // All three candidate families use DCT_DCT. Only ordinary and
+        // filter-intra predictors use the visible DC preservation rule.
+        let transform = |pred: &[i32; 128], preserve_dc: bool| {
             let mut resid = [0i32; 128];
-            self.k.rd.residual_pred(&mut resid, &pred, &self.cfg.src[0], self.cfg.w, px, py, w, h);
+            self.k
+                .rd
+                .residual_pred(&mut resid, pred, &self.cfg.src[0], self.cfg.w, px, py, w, h);
             let (mut cf, tf) = if vert {
                 self.k.dct.dct8x16_t(&resid, &self.ctx.quant)
             } else {
                 self.k.dct.dct16x8_t(&resid, &self.ctx.quant)
             };
-            self.luma_rect_trellis(&mut cf, &tf, dcq, acq, scan, lam, w, h, px, py);
-            self.k.rd.preserve_dc(&mut cf[0], &resid[..]);
-            // The DC-only proxy is priced again by its caller under SATD.
-            if modes.len() == 1 && fi_budget == 0 && hist.is_none() {
-                return (m, d, pred, resid, cf, None, None);
+            let rate_scan = self.luma_rect_trellis(&mut cf, &tf, dcq, acq, scan, lam, w, h, px, py);
+            if preserve_dc {
+                self.k.rd.preserve_dc(&mut cf[0], &resid);
             }
-            let rr = if vert {
-                self.k.idct.idct_dequant_8x16(&cf, &self.ctx.quant)
+            let rr = if rate_scan.len() == 1 && cf[0] == 0 {
+                [0; 128]
             } else {
-                self.k.idct.idct_dequant_16x8(&cf, &self.ctx.quant)
+                inv_rect_luma_128(&self.k.idct, &cf, &self.ctx.quant, vert, 1)
             };
+            (resid, cf, rr, rate_scan)
+        };
+
+        let mut winner = None;
+        let mut best_cost = f32::INFINITY;
+        let mut best_sse = i64::MAX;
+        for &(_, m, d) in &cands[..modes.len().min(3)] {
+            let mut pred = [0i32; 128];
+            predict(m, d, dc, &mut pred);
+            let (resid, cf, rr, rate_scan) = transform(&pred, true);
             let sse =
                 self.k.rd.sse_recon(&pred, &rr, self.src_blk(0, px, py, w, h), self.cfg.bd);
-            let mut bits = self.luma_rect_bits(&cf, scan, w, h, px, py, m, 1) + cdf_cost(kf, m);
+            let coeff_bits = self.luma_rect_bits(&cf, rate_scan, w, h, px, py, m, 1);
+            let mut bits = coeff_bits + cdf_cost(kf, m);
             if rect_ad && (V_PRED..=VERT_LEFT_PRED).contains(&m) {
                 bits += cdf_cost(&self.dcdf().angle_delta[m - V_PRED], (d + 3) as usize);
             }
@@ -1307,12 +1307,27 @@ impl<'a> LossyTile<'a> {
                 bits += cdf_cost(&self.dcdf().filter_intra[fi_bsize], 0);
             }
             let cost = rd_cost_i64(sse, mlam, bits);
-            if cost < best.0 {
-                best = (cost, m, pred, resid, cf, d);
+            if cost < best_cost {
+                best_cost = cost;
+                winner = Some(RectLumaWin {
+                    mode: m,
+                    delta: d,
+                    pred,
+                    resid,
+                    dct: RectTx {
+                        txtp: 1,
+                        cf,
+                        rr,
+                        sse,
+                        bits: coeff_bits,
+                    },
+                    palette: None,
+                    palette_bits: 0.0,
+                    filter: None,
+                });
                 best_sse = sse;
             }
         }
-        let mut best_fi: Option<FilterIntraMode> = None;
         if fi_budget > 0 {
             let mut fi_preds = [[0i32; 128]; 5];
             for (fi_si, &filter_mode) in self
@@ -1321,20 +1336,7 @@ impl<'a> LossyTile<'a> {
                 .enumerate()
             {
                 let pred = fi_preds[fi_si];
-                let mut resid = [0i32; 128];
-                self.k.rd.residual_pred(&mut resid, &pred, &self.cfg.src[0], self.cfg.w, px, py, w, h);
-                let (mut cf, tf) = if vert {
-                    self.k.dct.dct8x16_t(&resid, &self.ctx.quant)
-                } else {
-                    self.k.dct.dct16x8_t(&resid, &self.ctx.quant)
-                };
-                self.luma_rect_trellis(&mut cf, &tf, dcq, acq, scan, lam, w, h, px, py);
-                self.k.rd.preserve_dc(&mut cf[0], &resid[..]);
-                let rr = if vert {
-                    self.k.idct.idct_dequant_8x16(&cf, &self.ctx.quant)
-                } else {
-                    self.k.idct.idct_dequant_16x8(&cf, &self.ctx.quant)
-                };
+                let (resid, cf, rr, rate_scan) = transform(&pred, true);
                 let sse =
                     self.k.rd.sse_recon(&pred, &rr, self.src_blk(0, px, py, w, h), self.cfg.bd);
                 // Admission needs `sse <= best_sse`: skip the rate pass otherwise.
@@ -1343,68 +1345,85 @@ impl<'a> LossyTile<'a> {
                 }
                 // The tx-type set is keyed on the filter mode's intra direction.
                 let tx_mode = filter_intra_tx_mode(Some(filter_mode), DC_PRED);
-                let bits = self.luma_rect_bits(&cf, scan, w, h, px, py, tx_mode, 1)
+                let coeff_bits = self.luma_rect_bits(&cf, rate_scan, w, h, px, py, tx_mode, 1);
+                let bits = coeff_bits
                     + cdf_cost(kf, DC_PRED)
                     + cdf_cost(&self.dcdf().filter_intra[fi_bsize], 1)
                     + cdf_cost(&self.dcdf().filter_intra_mode, filter_mode as usize);
                 let cost = rd_cost_i64(sse, mlam, bits);
-                // Same admission as the square leaves: must not lose SSE.
-                if sse <= best_sse && cost < best.0 {
-                    best = (cost, DC_PRED, pred, resid, cf, 0);
+                if cost < best_cost {
+                    best_cost = cost;
                     best_sse = sse;
-                    best_fi = Some(filter_mode);
+                    winner = Some(RectLumaWin {
+                        mode: DC_PRED,
+                        delta: 0,
+                        pred,
+                        resid,
+                        dct: RectTx {
+                            txtp: 1,
+                            cf,
+                            rr,
+                            sse,
+                            bits: coeff_bits,
+                        },
+                        palette: None,
+                        palette_bits: 0.0,
+                        filter: Some(filter_mode),
+                    });
                 }
             }
         }
         // Palette leaf: 16x8 / 8x16 is the dominant palette shape on text
         // (one glyph-row band), and the only way a palette reaches it —
         // SPLIT to 8x8 pays the header twice, a 16x16 spans two text bands.
-        let mut best_pal: Option<LossyLumaPalette> = None;
         if let Some(hist) = hist {
-            for (palette, pred) in
-                self.rank_luma_palette_candidates::<128>(&hist, px, py, w, h, mlam * K_PART_LAMBDA)
+            for palette in
+                self.rank_luma_palette_candidates(&hist, px, py, w, h, mlam * K_PART_LAMBDA)
             {
                 // Exact bound: distortion and coefficient bits are >= 0, so a
                 // finalist whose signalling alone loses cannot win.
                 let pal_bits = self.palette_rate_bits(px, py, &palette);
-                if rate_cost(mlam, cdf_cost(kf, DC_PRED) + pal_bits) >= best.0 {
+                if rate_cost(mlam, cdf_cost(kf, DC_PRED) + pal_bits) >= best_cost {
                     continue;
                 }
-                let mut resid = [0i32; 128];
-                self.k.rd.residual_pred(&mut resid, &pred, &self.cfg.src[0], self.cfg.w, px, py, w, h);
-                let (mut cf, tf) = if vert {
-                    self.k.dct.dct8x16_t(&resid, &self.ctx.quant)
-                } else {
-                    self.k.dct.dct16x8_t(&resid, &self.ctx.quant)
-                };
-                self.luma_rect_trellis(&mut cf, &tf, dcq, acq, scan, lam, w, h, px, py);
-                let rr = if vert {
-                    self.k.idct.idct_dequant_8x16(&cf, &self.ctx.quant)
-                } else {
-                    self.k.idct.idct_dequant_16x8(&cf, &self.ctx.quant)
-                };
+                let mut pred = [0i32; 128];
+                palette.predict(&mut pred);
+                let (resid, cf, rr, rate_scan) = transform(&pred, false);
                 let sse = self.k.rd.sse_recon(&pred, &rr, self.src_blk(0, px, py, w, h), self.cfg.bd);
-                let bits = self.luma_rect_bits(&cf, scan, w, h, px, py, DC_PRED, 1)
-                    + cdf_cost(kf, DC_PRED)
-                    + pal_bits;
+                let coeff_bits = self.luma_rect_bits(&cf, rate_scan, w, h, px, py, DC_PRED, 1);
+                let bits = coeff_bits + cdf_cost(kf, DC_PRED) + pal_bits;
                 let cost = rd_cost_i64(sse, mlam, bits);
-                if cost < best.0 {
-                    best = (cost, DC_PRED, pred, resid, cf, 0);
-                    best_pal = Some(palette);
-                    best_fi = None;
+                if cost < best_cost {
+                    best_cost = cost;
+                    winner = Some(RectLumaWin {
+                        mode: DC_PRED,
+                        delta: 0,
+                        pred,
+                        resid,
+                        dct: RectTx {
+                            txtp: 1,
+                            cf,
+                            rr,
+                            sse,
+                            bits: coeff_bits,
+                        },
+                        palette: Some(palette),
+                        palette_bits: pal_bits,
+                        filter: None,
+                    });
                 }
             }
         }
-        (best.1, best.5, best.2, best.3, best.4, best_pal, best_fi)
+        winner.expect("rectangular mode search always includes DC")
     }
 
-    /// Transform-type trial for a rectangular luma leaf: ADST_ADST against the
-    /// committed DCT_DCT candidate.
+    /// Challenge the selected mode's DCT_DCT with the other legal transforms.
+    /// Each retained price excludes mode syntax, which is constant here.
     #[allow(clippy::too_many_arguments)]
     fn rect_leaf_tx_trial(
         &self,
         resid: &[i32; 128],
-        dct_cf: &[i32; 128],
+        mut best: RectTx,
         pred: &[i32; 128],
         px: usize,
         py: usize,
@@ -1415,9 +1434,9 @@ impl<'a> LossyTile<'a> {
         refine: bool,
         palette: bool,
         allow_split: bool,
-    ) -> (usize, [i32; 128]) {
+    ) -> RectTx {
         if !palette && (!refine || !self.cfg.speed.at_least_slow()) {
-            return (1, *dct_cf);
+            return best;
         }
         let (w, h) = if vert { (8usize, 16usize) } else { (16, 8) };
         let scan: &[u32] = if vert { &SCAN_8X16 } else { &SCAN_16X8 };
@@ -1426,21 +1445,7 @@ impl<'a> LossyTile<'a> {
             self.k.rd.sse_recon(pred, rr, self.src_blk(0, px, py, w, h), self.cfg.bd)
         };
 
-        let dct_rr = if vert {
-            self.k.idct.idct_dequant_8x16(dct_cf, &self.ctx.quant)
-        } else {
-            self.k.idct.idct_dequant_16x8(dct_cf, &self.ctx.quant)
-        };
-        let mut best_sse = sse_of(&dct_rr);
-        let mut best = (
-            rd_cost_i64(
-                best_sse,
-                mlam,
-                self.luma_rect_bits(dct_cf, scan, w, h, px, py, y_mode, 1),
-            ),
-            1usize,
-            *dct_cf,
-        );
+        let mut best_cost = rd_cost_i64(best.sse, mlam, best.bits);
 
         // Palette leaves: DCT vs IDTX only (see the 16x16 IDTX note).
         let adst_types: &[usize] = if palette { &[] } else { &[ADST_ADST_TX8_IDX, 5, 6] };
@@ -1454,22 +1459,26 @@ impl<'a> LossyTile<'a> {
                 (false, 5) => self.k.dct.adstdct16x8_t(resid, &self.ctx.quant),
                 (false, _) => self.k.dct.dctadst16x8_t(resid, &self.ctx.quant),
             };
-            self.luma_rect_trellis(&mut acf, &atf, dcq, acq, scan, lam, w, h, px, py);
+            let rate_scan =
+                self.luma_rect_trellis(&mut acf, &atf, dcq, acq, scan, lam, w, h, px, py);
             // Same DC-preservation snap the DCT candidate gets.
             self.k.rd.preserve_dc(&mut acf[0], &resid[..]);
             let rr = inv_rect_luma_128(&self.k.idct, &acf, &self.ctx.quant, vert, txtp);
             let sse = sse_of(&rr);
-            if sse > best_sse + self.tx_guard(best_sse) {
+            if sse > best.sse + self.tx_guard(best.sse) {
                 continue;
             }
-            let c = rd_cost_i64(
-                sse,
-                mlam,
-                self.luma_rect_bits(&acf, scan, w, h, px, py, y_mode, txtp),
-            );
-            if c < best.0 {
-                best = (c, txtp, acf);
-                best_sse = sse;
+            let bits = self.luma_rect_bits(&acf, rate_scan, w, h, px, py, y_mode, txtp);
+            let c = rd_cost_i64(sse, mlam, bits);
+            if c < best_cost {
+                best_cost = c;
+                best = RectTx {
+                    txtp,
+                    cf: acf,
+                    rr,
+                    sse,
+                    bits,
+                };
             }
         }
         // IDTX (0) and the 1-D classes V_DCT (2) / H_DCT (3): no RDOQ (see
@@ -1484,12 +1493,18 @@ impl<'a> LossyTile<'a> {
             };
             let rr = inv_rect_luma_128(&self.k.idct, &icf, &self.ctx.quant, vert, 0);
             let sse = sse_of(&rr);
-            if sse <= best_sse {
+            if sse <= best.sse {
                 let bits = self.luma_rect_bits(&icf, scan, w, h, px, py, y_mode, 0);
                 let c = rd_cost_i64(sse, mlam, bits);
-                if c < best.0 {
-                    best = (c, 0, icf);
-                    best_sse = sse;
+                if c < best_cost {
+                    best_cost = c;
+                    best = RectTx {
+                        txtp: 0,
+                        cf: icf,
+                        rr,
+                        sse,
+                        bits,
+                    };
                 }
             }
         }
@@ -1503,14 +1518,20 @@ impl<'a> LossyTile<'a> {
             };
             let rr = inv_rect_luma_128(&self.k.idct, &vcf, &self.ctx.quant, vert, txtp);
             let sse = sse_of(&rr);
-            if sse > best_sse {
+            if sse > best.sse {
                 continue;
             }
             let bits = self.luma_rect_bits_1d(&vcf, w, one_d_vertical, px, py, y_mode);
             let c = rd_cost_i64(sse, mlam, bits);
-            if c < best.0 {
-                best = (c, txtp, vcf);
-                best_sse = sse;
+            if c < best_cost {
+                best_cost = c;
+                best = RectTx {
+                    txtp,
+                    cf: vcf,
+                    rr,
+                    sse,
+                    bits,
+                };
             }
         }
         // tx_depth 1: two TX_8X8 (DCT, the 4:2:0 sub-TX type set) predicted
@@ -1518,13 +1539,12 @@ impl<'a> LossyTile<'a> {
         // half from the running reconstruction). Plain RD, no SSE gate —
         // the 16x16 block's split decision is priced the same way.
         if allow_split && !palette {
-            let (split_cf, sse, bits) = self.rect_split_try(resid, pred, px, py, vert, y_mode, lam);
-            let c = rd_cost_i64(sse, mlam, bits);
-            if c < best.0 {
-                best = (c, RECT_SPLIT_TXTP, split_cf);
+            let split = self.rect_split_try(resid, pred, px, py, vert, y_mode, lam);
+            if rd_cost_i64(split.sse, mlam, split.bits) < best_cost {
+                return split;
             }
         }
-        (best.1, best.2)
+        best
     }
 
     /// Commit a rect16 leaf's tx_depth 1 (two TX_8X8 DCT): the decoder
@@ -1664,13 +1684,38 @@ impl<'a> LossyTile<'a> {
         } else {
             self.k.intrapred.dc_pred_16x8(&self.ctx.recon[0], self.cfg.w, px, py, self.cfg.bd as i32)
         };
-        let (y_mode, y_delta, pred, resid, dct, rpal, rfi) =
-            self.rect16_luma_mode_search(px, py, vert, have_tr, have_bl, dc, lam, emlam, true);
+        let RectLumaWin {
+            mode: y_mode,
+            delta: y_delta,
+            pred,
+            resid,
+            dct,
+            palette: rpal,
+            filter: rfi,
+            ..
+        } = self.rect16_luma_mode_search(px, py, vert, have_tr, have_bl, dc, lam, emlam, true);
         let tx_mode = filter_intra_tx_mode(rfi, y_mode);
         let allow_split = self.rect_split_allowed() && rpal.is_none() && rfi.is_none()
             && (crate::tuning::get().rect_full_modes || Self::rect_tbfree(y_mode, y_delta));
-        let (mut ltxtp, lcf) = self.rect_leaf_tx_trial(
-            &resid, &dct, &pred, px, py, vert, tx_mode, lam, emlam, true, rpal.is_some(), allow_split,
+        let RectTx {
+            txtp: mut ltxtp,
+            cf: lcf,
+            rr,
+            bits,
+            sse,
+        } = self.rect_leaf_tx_trial(
+            &resid,
+            dct,
+            &pred,
+            px,
+            py,
+            vert,
+            tx_mode,
+            lam,
+            emlam,
+            true,
+            rpal.is_some(),
+            allow_split,
         );
         let (w, h) = if vert { (8, 16) } else { (16, 8) };
         let mut split_cf = [[0; 64]; 2];
@@ -1678,17 +1723,9 @@ impl<'a> LossyTile<'a> {
         if ltxtp == RECT_SPLIT_TXTP {
             (split_cf, recon) = self.rect_split_commit(px, py, vert, have_tr, have_bl, y_mode, y_delta, lam);
         } else {
-            let rr = inv_rect_luma_128(&self.k.idct, &lcf, &self.ctx.quant, vert, ltxtp);
             self.k.rd.recon_add_pred(&mut recon, &pred, &rr, (1 << self.cfg.bd) - 1);
             if allow_split && crate::tuning::get().rect_split_seq {
-                let whole_sse = self.k.rd.sse_recon(&pred, &rr, self.src_blk(0, px, py, w, h), self.cfg.bd);
-                let scan: &[u32] = if vert { &SCAN_8X16 } else { &SCAN_16X8 };
-                let whole_bits = if ltxtp == 2 || ltxtp == 3 {
-                    self.luma_rect_bits_1d(&lcf, w, ltxtp == 2, px, py, tx_mode)
-                } else {
-                    self.luma_rect_bits(&lcf, scan, w, h, px, py, tx_mode, ltxtp)
-                };
-                let whole_rd = rd_cost_i64(whole_sse, emlam, whole_bits);
+                let whole_rd = rd_cost_i64(sse, emlam, bits);
                 let (cf, rec) = self.rect_split_commit(px, py, vert, have_tr, have_bl, y_mode, y_delta, lam);
                 let split_sse = self.k.rd.sse_recon(
                     &rec.map(i32::from), &[0; 128], self.src_blk(0, px, py, w, h), self.cfg.bd,
@@ -1761,9 +1798,9 @@ impl<'a> LossyTile<'a> {
         crate::tuning::get().rect_tx_split
     }
 
-    /// Estimate of a rect16 leaf coded as two TX_8X8: (half-major coefficients,
-    /// SSE, bits incl. the tx_depth delta vs depth 0). Both halves use the
-    /// given whole-leaf prediction and the pre-leaf coefficient contexts.
+    /// Estimate a rectangular leaf as two TX_8X8s with the whole-leaf
+    /// prediction and pre-leaf contexts. Store coefficients half-major,
+    /// reconstructed residuals in raster order and the tx_depth rate delta.
     #[allow(clippy::too_many_arguments)]
     fn rect_split_try(
         &self,
@@ -1774,10 +1811,11 @@ impl<'a> LossyTile<'a> {
         vert: bool,
         y_mode: usize,
         lam: f32,
-    ) -> ([i32; 128], i64, f32) {
+    ) -> RectTx {
         let (w, h) = if vert { (8usize, 16usize) } else { (16, 8) };
         let (dcq, acq) = (self.ctx.quant.dc_q() as f32, self.ctx.quant.ac_q() as f32);
         let mut cf128 = [0i32; 128];
+        let mut rr128 = [0; 128];
         let mut sse_sum = 0i64;
         let mut bits = self.tx_depth_bits(px, py, w, h, 1) - self.tx_depth_bits(px, py, w, h, 0);
         for i in 0..2 {
@@ -1808,11 +1846,18 @@ impl<'a> LossyTile<'a> {
                 self.ctx.quant.qidx() as i32,
             );
             let rr = self.k.idct.idct_dequant_8x8(&cf, &self.ctx.quant);
+            rect_half_place(&mut rr128, &rr, vert, i);
             sse_sum += sse_recon::<64, 8>(&self.k.rd, &p8, &rr, self.src_blk(0, bx, by, 8, 8), self.cfg.bd);
             bits += self.luma_bits_ctx_bounded(&cf, rate_scan, 8, bx, by, y_mode, 1, sk, ds, f32::INFINITY);
             cf128[64 * i..64 * i + 64].copy_from_slice(&cf);
         }
-        (cf128, sse_sum, bits)
+        RectTx {
+            txtp: RECT_SPLIT_TXTP,
+            cf: cf128,
+            rr: rr128,
+            sse: sse_sum,
+            bits,
+        }
     }
 
     /// Bits of a [`RECT_SPLIT_TXTP`] leaf: both TX_8X8 halves plus the
@@ -1832,22 +1877,39 @@ impl<'a> LossyTile<'a> {
         bits
     }
 
-    fn rd_cost_horz(&self, px: usize, py: usize, thr: bool, lhb: bool, prdo: f32) -> f32 {
+    /// Price the two halves in the original addition order. The caller
+    /// rejects a pair at equality, so a losing prefix needs no second leaf.
+    #[allow(clippy::too_many_arguments)]
+    fn rd_cost_rect16_pair(
+        &self,
+        px: usize,
+        py: usize,
+        vert: bool,
+        thr: bool,
+        lhb: bool,
+        prdo: f32,
+        bias: f32,
+        best: f32,
+    ) -> f32 {
         let mlam = self.mlam() * prdo;
-        let (t0, b0) = self.rect_edge_flags(px, py, false, false, thr, lhb);
-        let (t1, b1) = self.rect_edge_flags(px, py + 8, false, true, thr, lhb);
-        rate_cost(mlam, self.part16_rate(px / 8, py / 8, 1))
-            + self.rd_cost_rect16_leaf(px, py, false, t0, b0, prdo)
-            + self.rd_cost_rect16_leaf(px, py + 8, false, t1, b1, prdo)
-    }
-
-    fn rd_cost_vert(&self, px: usize, py: usize, thr: bool, lhb: bool, prdo: f32) -> f32 {
-        let mlam = self.mlam() * prdo;
-        let (t0, b0) = self.rect_edge_flags(px, py, true, false, thr, lhb);
-        let (t1, b1) = self.rect_edge_flags(px + 8, py, true, true, thr, lhb);
-        rate_cost(mlam, self.part16_rate(px / 8, py / 8, 2))
-            + self.rd_cost_rect16_leaf(px, py, true, t0, b0, prdo)
-            + self.rd_cost_rect16_leaf(px + 8, py, true, t1, b1, prdo)
+        let (tr, bl) = self.rect_edge_flags(px, py, vert, false, thr, lhb);
+        let signal = self.part16_rate(px / 8, py / 8, if vert { 2 } else { 1 });
+        let first = rate_cost(mlam, signal) + self.rd_cost_rect16_leaf(px, py, vert, tr, bl, prdo);
+        // Alternate tuning can allow negative distortion or a split-depth
+        // rate credit. Keep the full walk in those configurations.
+        let t = crate::tuning::get();
+        if first * bias >= best
+            && bias > 0.0
+            && mlam >= 0.0
+            && !rect_dec_refine()
+            && (!t.proxy_luma_bridge || t.proxy_luma_scale >= 0.0)
+            && crate::partition_rd::luma_satd_scale(self.ctx.aq.base_q, !self.cfg.is_444()) >= 0.0
+        {
+            return f32::INFINITY;
+        }
+        let (x, y) = if vert { (px + 8, py) } else { (px, py + 8) };
+        let (tr, bl) = self.rect_edge_flags(x, y, vert, true, thr, lhb);
+        first + self.rd_cost_rect16_leaf(x, y, vert, tr, bl, prdo)
     }
 
     #[allow(clippy::type_complexity, clippy::too_many_arguments)]
@@ -4710,14 +4772,16 @@ impl<'a> LossyTile<'a> {
             && let Some(hist) = block_color_histogram(&self.cfg.src[0], self.cfg.w, px, py, 16, 16)
             && (joint_large || self.palette_can_win(px, py, 16, mlam, best_eff))
         {
-            for (palette, pred) in
-                self.rank_luma_palette_candidates::<256>(&hist, px, py, 16, 16, mlam * K_PART_LAMBDA)
+            for palette in
+                self.rank_luma_palette_candidates(&hist, px, py, 16, 16, mlam * K_PART_LAMBDA)
             {
                 let mode_bits = self.mode_bits(px, py, DC_PRED);
                 let pal_bits = self.palette_rate_bits(px, py, &palette);
                 if !joint_large && rate_cost(mlam, mode_bits + pal_bits) >= best_eff {
                     continue;
                 }
+                let mut pred = [0i32; 256];
+                palette.predict(&mut pred);
                 let mut resid = self.sbuf_i256();
                 self.k.rd.residual_pred(
                     &mut resid[..],

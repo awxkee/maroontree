@@ -34,7 +34,7 @@ use crate::tables::{COEFF_BASE_RANGE, EOB_BITW, NUM_BASE_LEVELS};
 
 #[allow(dead_code)]
 pub(crate) fn est_block_bits(cf: &[i32], scan: &[u32]) -> u32 {
-    let Some(eob) = scan.iter().rposition(|&rc| cf[rc as usize] != 0) else {
+    let Some(eob) = crate::coeffs::last_nonzero(cf, scan) else {
         return 1;
     };
     let mag: u32 = scan[..=eob]
@@ -264,7 +264,7 @@ pub(crate) fn hi_tok_cost_with_table(m: u32, br_cdf: &[u16], table: &[u32; 32769
 /// Candidate non-directional luma modes evaluated by the mode search, in CDF
 /// symbol order (DC first).
 pub(crate) fn block_rate_bits(cf: &[i32], scan: &[u32]) -> f32 {
-    let Some(eob) = scan.iter().rposition(|&rc| cf[rc as usize] != 0) else {
+    let Some(eob) = crate::coeffs::last_nonzero(cf, scan) else {
         return 1.0; // all-zero: just the txb_skip flag
     };
 

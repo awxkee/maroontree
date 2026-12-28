@@ -114,7 +114,7 @@ fn screen_color_limits_match_palette_histogram() {
 
 #[test]
 fn chroma_shortlist_matches_exhaustive_ranking_including_ties() {
-    for flat in [false, true] {
+    for (flat, fixed) in [(true, 0), (false, 0), (false, 1), (false, 2), (false, 3)] {
         let src = [4096, 1024, 1024].map(|len| {
             (0..len)
                 .map(|i| {
@@ -129,6 +129,11 @@ fn chroma_shortlist_matches_exhaustive_ranking_including_ties() {
         let mut tile = LossyTile::new(Chroma::I420, 120, 8, 64, 64, &src, QmLevels::FLAT)
             .with_speed(Speed::Slow);
         tile.ctx.recon.clone_from(&src);
+        for plane in 1..=2 {
+            if fixed & (1 << (plane - 1)) != 0 {
+                tile.ctx.recon[plane].fill(71 * plane as u16);
+            }
+        }
         for w in [4, 8] {
             let mut all = Vec::new();
             for mode in V_PRED..=PAETH_PRED {
@@ -589,6 +594,138 @@ fn ordinary_luma_syntax_includes_directional_zero_delta() {
 }
 
 #[test]
+fn uniform_luma_shortlist_keeps_ties_and_speed_rules() {
+    let src = std::array::from_fn(|_| vec![215u16; 32 * 32]);
+    let mut tile =
+        LossyTile::new(Chroma::I444, 120, 8, 32, 32, &src, QmLevels::FLAT).with_speed(Speed::Fast);
+    tile.ctx.recon[0].fill(215);
+    let modes = [PAETH_PRED, V_PRED, DC_PRED];
+    let rank = |tile: &LossyTile| tile.rank_luma_modes::<64>(&modes, 8, 8, 8, 8, true, true, 2);
+    tile.cfg.sparse_edges = true;
+    assert_eq!(rank(&tile).modes.as_slice(), &[DC_PRED]);
+    tile.cfg.sparse_edges = false;
+    let result = rank(&tile);
+    assert_eq!(result.modes.as_slice(), &[DC_PRED, V_PRED]);
+    assert_eq!(result.groups(true).count(), 1);
+    assert_eq!(result.groups(false).count(), 2);
+    let group = result.groups(true).next().unwrap();
+    assert_eq!(cheapest_luma_mode(group, |_| 1.0), (1.0, DC_PRED));
+    assert_eq!(
+        cheapest_luma_mode(group, |m| if m == DC_PRED { 3.0 } else { 2.0 }),
+        (2.0, V_PRED)
+    );
+    tile.cfg.speed = Speed::ExtraSlow;
+    let fixed = tile.proxy_mode_beam(8, 8, 8, true, true, &mut [0; 64]);
+    assert_eq!(fixed.modes.as_slice(), &[DC_PRED, PAETH_PRED]);
+    for (x, y, extended) in [
+        (7, 7, false),
+        (15, 7, false),
+        (7, 15, false),
+        (23, 7, true),
+        (7, 23, true),
+    ] {
+        tile.ctx.recon[0][y * 32 + x] += 1;
+        assert!(!rank(&tile).flat);
+        assert_eq!(
+            tile.uniform_luma_reference(8, 8, 8, 8, false, false)
+                .is_some(),
+            extended
+        );
+        tile.ctx.recon[0][y * 32 + x] -= 1;
+    }
+}
+
+#[test]
+fn chroma_mode_ranking_matches_full_search_on_constant_edges() {
+    let src = std::array::from_fn(|_| (0..64 * 64).map(|i| (i * 37 % 256) as u16).collect());
+    let mut tile = LossyTile::new(Chroma::I444, 120, 8, 64, 64, &src, QmLevels::FLAT)
+        .with_speed(Speed::ExtraSlow);
+    let modes: Vec<_> = nd_modes()
+        .iter()
+        .copied()
+        .filter(|&m| m != DC_PRED)
+        .collect();
+    // A single changed corner or extension sample can break the tie.
+    for changed in [None, Some(7 * 64 + 7), Some(7 * 64 + 23), Some(23 * 64 + 7)] {
+        for plane in 1..=2 {
+            tile.ctx.recon[1].fill(71);
+            tile.ctx.recon[2].fill(142);
+            if let Some(i) = changed {
+                tile.ctx.recon[plane][i] = 250;
+            }
+            let mut expected = DirectionalTopK::new();
+            for &mode in &modes {
+                let mut cost = 0;
+                for p in 1..=2 {
+                    let mut pred = [0; 64];
+                    tile.k.intrapred.predict_nd(
+                        mode,
+                        &tile.ctx.recon[p],
+                        64,
+                        8,
+                        8,
+                        8,
+                        8,
+                        true,
+                        true,
+                        64,
+                        64,
+                        tile.chroma_filter_type(8, 8),
+                        &mut pred,
+                        8,
+                    );
+                    cost += tile
+                        .k
+                        .rd
+                        .satd_sad_proxy(tile.src_blk(p, 8, 8, 8, 8), &pred, 8);
+                }
+                expected.insert(mode, cost);
+            }
+            let top = tile.rank_chroma_modes::<64>(&modes, 8, 8, 8, 8, 8, 8, true, true);
+            assert_eq!(top.len, expected.len);
+            assert_eq!(top.modes, expected.modes);
+            assert_eq!(top.costs, expected.costs);
+        }
+    }
+}
+
+#[test]
+fn uniform_reference_matches_every_angle_prediction() {
+    for bd in [8, 10, 12] {
+        let value = (1 << bd) - 1;
+        let src = std::array::from_fn(|_| vec![value; 64 * 64]);
+        let mut tile = LossyTile::new(Chroma::I444, 120, bd, 64, 64, &src, QmLevels::FLAT);
+        tile.ctx.recon[0].fill(value);
+        for (w, h) in [(4, 4), (8, 8), (16, 16), (32, 32), (8, 16), (16, 4)] {
+            let dc = tile.uniform_luma_reference(8, 8, w, h, true, true).unwrap();
+            assert_eq!(
+                dc,
+                tile.k
+                    .intrapred
+                    .dc_pred(&src[0], 64, 8, 8, w, h, i32::from(bd))
+            );
+            let mut pred = vec![0; w * h];
+            for &mode in nd_modes().iter().filter(|&&m| m != DC_PRED) {
+                for filter in [true, false] {
+                    let radius = if is_directional_mode(mode) { 3 } else { 0 };
+                    for delta in -radius..=radius {
+                        pred.fill(0);
+                        tile.k.intrapred.predict_nd_ad(
+                            mode, delta, &src[0], 64, 8, 8, w, h, true, true, 64, 64, filter,
+                            &mut pred, bd,
+                        );
+                        assert!(
+                            pred.iter().all(|&v| v == dc),
+                            "mode {mode}, delta {delta}, {w}x{h}, {bd} bits"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn global_angles_recover_a_family_pruned_at_delta_zero() {
     fn check<const N: usize>(dim: usize) {
         let w = 64;
@@ -627,13 +764,13 @@ fn global_angles_recover_a_family_pruned_at_delta_zero() {
                     .with_speed(Speed::ExtraSlow);
                 tile.ctx.recon[0].clone_from(&recon);
                 let nominal = tile.rank_luma_modes::<N>(nd_modes(), 8, 8, dim, dim, true, true, 1);
-                if nominal.contains(&mode) {
+                if nominal.modes.contains(&mode) {
                     continue;
                 }
                 let candidates =
                     tile.rank_luma_candidates::<N>(nd_modes(), 8, 8, dim, dim, true, true, 1);
                 assert_eq!(candidates.len(), 3);
-                assert_eq!(candidates[0], (nominal[0], 0));
+                assert_eq!(candidates[0], (nominal.modes[0], 0));
                 if candidates.contains(&(mode, delta)) {
                     recovered = true;
                     break;
@@ -976,6 +1113,75 @@ fn coefficient_costs_follow_decision_snapshot_switches() {
         let br = &snapshot.br_tok[1][0][0];
         assert_eq!(costs.bt[1][0][0][0], cdf_cost(base, 0));
         assert_eq!(costs.br[1][0][0][0], cdf_cost(br, 0));
+    }
+}
+
+#[test]
+fn chroma_proxy_matches_full_dc_transform_and_local_weight() {
+    for chroma in [Chroma::I420, Chroma::I422, Chroma::I444] {
+        let (sx, sy) = (chroma.sub_x(), chroma.sub_y());
+        for bd in [8, 10, 12] {
+            let mid = 1u16 << (bd - 1);
+            let mut src = [
+                (0..32 * 32).map(|i| (i % 127) as u16).collect(),
+                vec![mid; (32 * 32) >> (sx + sy)],
+                vec![mid; (32 * 32) >> (sx + sy)],
+            ];
+            // U is predicted exactly. A one-sample V error survives in
+            // distortion even if the whole quantized transform is zero.
+            src[2][0] += 1;
+            let tile = LossyTile::new(chroma, 180, bd, 32, 32, &src, QmLevels::FLAT)
+                .with_speed(Speed::ExtraSlow);
+            let score = tile.chroma_proxy(0, 0, 8, 8, 1.0, false);
+            for plane in 1..=2 {
+                let mut resid = [0; 64];
+                tile.k.rd.residual_dc(
+                    &mut resid,
+                    &src[plane],
+                    tile.cfg.cw,
+                    0,
+                    0,
+                    8,
+                    8,
+                    i32::from(mid),
+                );
+                let q = &tile.ctx.cquant;
+                let (mut cf, tf) = tile.k.dct.dct8x8_t(&resid, q);
+                trellis_optimize(
+                    &mut cf,
+                    &tf,
+                    q.dc_q() as f32,
+                    q.ac_q() as f32,
+                    &SCAN_8X8,
+                    tile.trellis_lambda(),
+                );
+                assert_eq!(cf, [0; 64]);
+                let rr = tile.k.idct.idct_dequant_8x8(&cf, q);
+                let distortion = tile.k.rd.chroma_sse(
+                    tile.src_blk(plane, 0, 0, 8, 8),
+                    bd,
+                    &[],
+                    i32::from(mid),
+                    &rr,
+                );
+                let expected = crate::partition_rd::rd_cost(
+                    tile.proxy_chroma_wsse(distortion),
+                    tile.mlam_c(),
+                    tile.chroma_rect_bits(&cf, &SCAN_8X8, 8, 8, plane, 0, 0),
+                );
+                assert_eq!(score.planes[plane - 1].to_bits(), expected.to_bits());
+            }
+            let (w, h) = (8 << sx, 8 << sy);
+            let weight = tile.chroma_partition_weight_at(0, 0, w, h);
+            for refine in [false, true] {
+                let expected = weight * tile.rd_cost_chroma_block(0, 0, 8, 8, 1.0, refine);
+                assert_eq!(
+                    tile.weighted_chroma_block(0, 0, w, h, 1.0, refine)
+                        .to_bits(),
+                    expected.to_bits()
+                );
+            }
+        }
     }
 }
 
@@ -1432,6 +1638,206 @@ fn reused_snapshots_restore_nested_regions_and_palettes() {
             tile.ctx.maps.skip8[15] ^= true;
             tile.trial_restore(x, x, n, &snap);
             assert!(tile.ctx == original);
+        }
+    }
+}
+
+#[test]
+fn partition_rate_limit_keeps_every_winning_coefficient_price() {
+    let src = std::array::from_fn(|_| vec![0; 64 * 64]);
+    let tile = LossyTile::new(Chroma::I444, 80, 8, 64, 64, &src, QmLevels::FLAT)
+        .with_speed(Speed::ExtraSlow);
+    for lambda in [-1.0, 0.0, 0.013, 1.0, 2.775, 117.25, 8192.0] {
+        if lambda <= 0.0 {
+            assert_eq!(tile.partition_rate_limit(0.0, 1.0, lambda), f32::INFINITY);
+        }
+        for (dim, scan) in [
+            (8, &SCAN_8X8[..]),
+            (16, &SCAN_16X16[..]),
+            (32, &SCAN_32X32[..]),
+        ] {
+            let mut cf = vec![0; dim * dim];
+            for eob in [0, 1, 16, 17, 32, scan.len() - 1] {
+                cf[scan[eob] as usize] = 1 + (eob % 27) as i32;
+                let txtp = usize::from(dim != 32);
+                let price =
+                    |limit| tile.luma_bits_bounded(&cf, scan, dim, 0, 0, DC_PRED, txtp, limit);
+                let full = price(f32::INFINITY);
+                for d in [-0.75, 0.0, 137.13, 65535.0, 1.0e9] {
+                    let cost = |bits| crate::partition_rd::rd_cost(d, lambda, bits);
+                    let total = cost(full);
+                    for best in [d, total.next_down(), total, total.next_up(), f32::INFINITY] {
+                        let limit = tile.partition_rate_limit(best, d, lambda);
+                        let bounded = if limit < 0.0 {
+                            f32::INFINITY
+                        } else {
+                            cost(price(limit))
+                        };
+                        assert_eq!(bounded < best, total < best);
+                        assert_eq!(bounded.min(best).to_bits(), total.min(best).to_bits());
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn split4_all_modes_share_only_the_prediction_on_uniform_edges() {
+    let src = std::array::from_fn(|_| (0..32 * 32).map(|i| (i * 37 % 256) as u16).collect());
+    let mut tile = LossyTile::new(Chroma::I444, 32, 8, 32, 32, &src, QmLevels::FLAT)
+        .with_speed(Speed::ExtraSlow);
+    tile.ctx.aq.enabled = true;
+    tile.ctx.aq.base_q = 32;
+    tile.ctx.recon[0].fill(107);
+    assert!(tile.top_band());
+    let (lambda, mlam) = (0.05, 1.75);
+    let (dc, ac) = (tile.ctx.quant.dc_q() as f32, tile.ctx.quant.ac_q() as f32);
+    let mut expected = rate_cost(mlam, tile.part_bl8_rate(1, 1, 3));
+    for (x, y) in [(8, 8), (12, 8), (8, 12), (12, 12)] {
+        let pred = [107; 16];
+        let mut resid = [0; 16];
+        tile.k
+            .rd
+            .residual_pred(&mut resid, &pred, &src[0], 32, x, y, 4, 4);
+        let (mut cf, tf) = tile.k.dct.dct4x4_t(&resid, &tile.ctx.quant);
+        trellis_optimize(&mut cf, &tf, dc, ac, &SCAN_4X4, lambda);
+        let rr = tile.k.idct.idct_dequant_4x4(&cf, &tile.ctx.quant);
+        let dist = tile.luma_partition_distortion(x, y, 4, 4, ac, &pred, 0, &rr);
+        let mut best = f32::INFINITY;
+        for m in [DC_PRED, V_PRED, H_PRED, SMOOTH_PRED, PAETH_PRED] {
+            let mode_bits = if crate::tuning::get().exact_8x8_mode_rate {
+                tile.mode_bits(x, y, m)
+            } else {
+                4.0
+            };
+            let bits = tile.luma_bits(&cf, &SCAN_4X4, 4, x, y, m, 1) + mode_bits;
+            best = best.min(crate::partition_rd::rd_cost(dist, mlam, bits));
+        }
+        expected += best;
+    }
+    let got = tile.rd_cost_split4_luma(8, 8, lambda, mlam, f32::INFINITY, 1.0);
+    assert_eq!(got.to_bits(), expected.to_bits());
+}
+
+#[test]
+fn losing_split4_prefix_does_not_poison_full_price_or_change_ties() {
+    let src = std::array::from_fn(|_| {
+        (0..32 * 32)
+            .map(|i| if (i / 4 + i / 128) % 2 == 0 { 16 } else { 240 })
+            .collect()
+    });
+    let tile = LossyTile::new(Chroma::I444, 120, 8, 32, 32, &src, QmLevels::FLAT)
+        .with_speed(Speed::ExtraSlow);
+    let price = |limit, bias| tile.rd_cost_split4_luma(0, 0, 0.05, 1.0, limit, bias);
+    let signal = tile.part_bl8_rate(0, 0, 3);
+    let bias = 1.125;
+    assert_eq!(price(signal * bias, bias), f32::INFINITY);
+    assert!(tile.memo.split4_rd_cache.borrow().is_empty());
+    let full = price(f32::INFINITY, bias);
+    assert!(full.is_finite() && full > signal);
+    for limit in [
+        signal,
+        (full * bias).next_down(),
+        full * bias,
+        (full * bias).next_up(),
+    ] {
+        tile.clear_sb_rd_caches();
+        assert_eq!(limit.min(price(limit, bias) * bias), limit.min(full * bias));
+        assert_eq!(price(f32::INFINITY, bias).to_bits(), full.to_bits());
+    }
+    tile.clear_sb_rd_caches();
+    assert_eq!(price(-1.0, -0.5).to_bits(), full.to_bits());
+}
+
+#[test]
+fn rectangular_pair_bound_keeps_the_original_sum_and_ties() {
+    let src = std::array::from_fn(|_| {
+        (0..32 * 32)
+            .map(|i| ((i * 13 + i / 32 * 31) % 251) as u16)
+            .collect()
+    });
+    let tile = LossyTile::new(Chroma::I444, 120, 8, 32, 32, &src, QmLevels::FLAT)
+        .with_speed(Speed::ExtraSlow);
+    for vert in [false, true] {
+        let (x, y) = if vert { (8, 0) } else { (0, 8) };
+        let first = tile.rd_cost_rect16_leaf(0, 0, vert, false, false, 1.0);
+        let second = tile.rd_cost_rect16_leaf(x, y, vert, false, false, 1.0);
+        let signal = rate_cost(
+            tile.mlam(),
+            tile.part16_rate(0, 0, if vert { 2 } else { 1 }),
+        );
+        let bias = 1.125;
+        let limit = (signal + first) * bias;
+        let price = |best| tile.rd_cost_rect16_pair(0, 0, vert, false, false, 1.0, bias, best);
+        tile.clear_sb_rd_caches();
+        assert_eq!(price(limit), f32::INFINITY);
+        assert_eq!(tile.memo.rect_leaf_cache.borrow().len(), 1);
+        assert_eq!(
+            price(limit.next_up()).to_bits(),
+            (signal + first + second).to_bits()
+        );
+        assert_eq!(tile.memo.rect_leaf_cache.borrow().len(), 2);
+    }
+}
+
+#[test]
+fn retained_rectangular_transform_matches_fresh_reconstruction_and_price() {
+    for pattern in 0..4 {
+        let src = std::array::from_fn(|_| {
+            (0..32 * 32)
+                .map(|i| match pattern {
+                    0 => 128,
+                    1 => [0, 255][i / 3 % 2],
+                    2 => ((i * 5 + i / 32 * 3) % 190) as u16,
+                    _ => ((i * 13 + i / 32 * 31) % 251) as u16,
+                })
+                .collect()
+        });
+        let mut tile = LossyTile::new(Chroma::I444, 120, 8, 32, 32, &src, QmLevels::FLAT)
+            .with_speed(Speed::ExtraSlow);
+        tile.cfg.screen_frame = pattern < 2;
+        let lam = tile.trellis_lambda();
+        let mlam = tile.lambda_d();
+        for vert in [false, true] {
+            let (w, h, scan) = if vert {
+                (8, 16, &SCAN_8X16)
+            } else {
+                (16, 8, &SCAN_16X8)
+            };
+            for refine in [false, true] {
+                let win =
+                    tile.rect16_luma_mode_search(0, 0, vert, false, false, 128, lam, mlam, refine);
+                let mode = filter_intra_tx_mode(win.filter, win.mode);
+                let verify = |tx: &RectTx| {
+                    let rr =
+                        inv_rect_luma_128(&tile.k.idct, &tx.cf, &tile.ctx.quant, vert, tx.txtp);
+                    assert_eq!(tx.rr, rr);
+                    let bits = match tx.txtp {
+                        RECT_SPLIT_TXTP => tile.rect_split_bits(&tx.cf, vert, 0, 0, mode),
+                        2 | 3 => tile.luma_rect_bits_1d(&tx.cf, w, tx.txtp == 2, 0, 0, mode),
+                        t => tile.luma_rect_bits(&tx.cf, scan, w, h, 0, 0, mode, t),
+                    };
+                    assert_eq!(tx.bits.to_bits(), bits.to_bits());
+                };
+                verify(&win.dct);
+                let tx = tile.rect_leaf_tx_trial(
+                    &win.resid,
+                    win.dct,
+                    &win.pred,
+                    0,
+                    0,
+                    vert,
+                    mode,
+                    lam,
+                    mlam,
+                    refine,
+                    win.palette.is_some(),
+                    win.filter.is_none(),
+                );
+                verify(&tx);
+                verify(&tile.rect_split_try(&win.resid, &win.pred, 0, 0, vert, mode, lam));
+            }
         }
     }
 }

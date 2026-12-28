@@ -621,7 +621,7 @@ impl<'a> LossyTile<'a> {
             // The map predicts both planes, leaving two zero transforms.
             if self.cfg.speed == Speed::Fast
                 && self.try_palette()
-                && let Some(up) = exact_uv_palette(
+                && let UvPaletteFit::Exact(up) = exact_uv_palette(
                     &self.cfg.src[1], &self.cfg.src[2], self.cfg.cw, px, py, 16, 16,
                 )
             {
@@ -1409,7 +1409,7 @@ impl<'a> LossyTile<'a> {
         // exact-pair path with the chroma stride and luma syntax context.
         if self.cfg.screen_frame
             && self.try_palette()
-            && let Some(up) = exact_uv_palette(
+            && let UvPaletteFit::Exact(up) = exact_uv_palette(
                 &self.cfg.src[1], &self.cfg.src[2], self.cfg.cw, cx, cy, 8, 8,
             )
         {

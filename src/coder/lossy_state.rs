@@ -303,6 +303,7 @@ impl<'a> LossyTile<'a> {
     /// Retain capacity so cache storage is bounded by one superblock's search.
     fn clear_sb_rd_caches(&self) {
         self.memo.palette_centers.borrow_mut().clear();
+        self.memo.palette_maps.borrow_mut().clear();
         self.memo.pal_est_cache.borrow_mut().clear();
         self.memo.chroma_rd_cache.borrow_mut().clear();
         self.memo.rd16_cache.borrow_mut().clear();
@@ -325,6 +326,7 @@ impl<'a> LossyTile<'a> {
         self.model.dec_cdfs = next;
         self.model.decision_cdf_warmed = warmed;
         self.model.coef_cost.take();
+        self.model.pal_uv_rate.take();
         *self.model.trial_cost.borrow_mut() = None;
     }
 
@@ -426,8 +428,9 @@ impl<'a> LossyTile<'a> {
                 cdfs: Cdfs::new(crate::coef_q::qcat(q)).with_band_tilt(band_tilt),
             },
             model: RateModel {
-                pal_y_cost: std::cell::RefCell::new(None),
-                pal_uv_cost: std::cell::RefCell::new(None),
+                pal_y_cost: Default::default(),
+                pal_uv_cost: Default::default(),
+                pal_uv_rate: Default::default(),
                 pal_cdfs: None,
                 coef_cost: std::cell::OnceCell::new(),
                 dec_cdfs: {
@@ -448,6 +451,7 @@ impl<'a> LossyTile<'a> {
                 rd_scale: Default::default(),
                 ibc_match_cache: Default::default(),
                 palette_centers: Default::default(),
+                palette_maps: Default::default(),
                 pal_est_cache: std::cell::RefCell::new(HashMap::new()),
                 chroma_rd_cache: std::cell::RefCell::new(HashMap::new()),
                 rd16_cache: std::cell::RefCell::new(HashMap::new()),
@@ -689,19 +693,19 @@ impl<'a> LossyTile<'a> {
     /// time; this closes that asymmetry. The transform-type symbol is a
     /// constant across candidate LEVELS, so it does not enter the trellis.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn luma_rect_trellis(
+    pub(crate) fn luma_rect_trellis<'s>(
         &self,
         cf: &mut [i32],
         tf: &[f32],
         dc_q: f32,
         ac_q: f32,
-        scan: &[u32],
+        scan: &'s [u32],
         lambda0: f32,
         w: usize,
         h: usize,
         px: usize,
         py: usize,
-    ) {
+    ) -> &'s [u32] {
         let c = self.dcdf();
         let (cls, eob_bin): (usize, &[u16]) = match (w * h, w.max(h)) {
             (32, 8) => (1, &c.eob_bin_32_l),
@@ -727,7 +731,7 @@ impl<'a> LossyTile<'a> {
             self.dc_sign_ctx_span(0, px / 4, py / 4, w / 4, h / 4),
             self.ctx.quant.qm_level(),
             self.ctx.quant.qidx() as i32,
-        );
+        )
     }
 
     /// Entropy-accurate rate for a square CHROMA transform of width `w` at
@@ -1895,7 +1899,7 @@ impl<'a> LossyTile<'a> {
         let mlam = self.mlam() * prdo;
         // The existing split breakout returns infinity. In that case NONE
         // wins even on a tie, so neither its luma nor chroma needs pricing.
-        let mut eff4_sum = self.rd_cost_split4_luma(px, py, lam, mlam);
+        let mut eff4_sum = self.rd_cost_split4_luma(px, py, lam, mlam, f32::INFINITY, 1.0);
         if eff4_sum == f32::INFINITY {
             return true;
         }
@@ -1906,9 +1910,7 @@ impl<'a> LossyTile<'a> {
         let none_chroma = if self.cfg.is_420() {
             0.0
         } else {
-            let sx = self.cfg.chroma.sub_x();
-            self.chroma_partition_weight_at(px, py, 8, 8)
-                * self.rd_cost_chroma_block(px >> sx, py, 8 >> sx, 8, prdo, false)
+            self.weighted_chroma_block(px, py, 8, 8, prdo, false)
         };
         let none_signal = rate_cost(mlam, self.part_bl8_rate(x8, y8, 0));
         let bounded = self.cfg.is_420()
@@ -1924,7 +1926,7 @@ impl<'a> LossyTile<'a> {
         // Best model-shortlisted cost for one 8x8 (DCT_DCT only; cheap proxy).
         let mut eff8 = f32::INFINITY;
         let mode_shortlist = self.rank_luma_modes::<64>(modes, px, py, 8, 8, false, false, 2);
-        for &m in &mode_shortlist {
+        for &m in &mode_shortlist.modes {
             let mut pred = [0i32; 64];
             if m == DC_PRED {
                 let d = self
@@ -1954,7 +1956,7 @@ impl<'a> LossyTile<'a> {
             } else {
                 0.0
             };
-            let price8 = |pred: &[i32; 64], extra: f32| -> f32 {
+            let price8 = |pred: &[i32; 64], extra: f32, best: f32| -> f32 {
                 let mut resid = [0i32; 64];
                 self.k.rd
                     .residual_pred(&mut resid, pred, &self.cfg.src[0], self.cfg.w, px, py, 8, 8);
@@ -1971,13 +1973,19 @@ impl<'a> LossyTile<'a> {
                     0,
                     &rr[..],
                 );
+                let limit = self.partition_rate_limit(best, distortion, mlam);
+                if limit < 0.0 {
+                    return f32::INFINITY;
+                }
                 crate::partition_rd::rd_cost(
                     distortion,
                     mlam,
-                    self.luma_bits(&cf, rate_scan, 8, px, py, m, 1) + mode_rate + extra,
+                    self.luma_bits_bounded(&cf, rate_scan, 8, px, py, m, 1, limit)
+                        + mode_rate
+                        + extra,
                 )
             };
-            let eff = price8(&pred, 0.0);
+            let eff = price8(&pred, 0.0, eff8);
             if eff < eff8 {
                 if beats_split(eff) {
                     return true;
@@ -2004,7 +2012,7 @@ impl<'a> LossyTile<'a> {
                         &mut pred,
                         self.cfg.bd,
                     );
-                    let eff = price8(&pred, cdf_cost(ad_cdf, (d + 3) as usize));
+                    let eff = price8(&pred, cdf_cost(ad_cdf, (d + 3) as usize), eff8);
                     if eff < eff8 {
                         if beats_split(eff) {
                             return true;
@@ -2021,13 +2029,15 @@ impl<'a> LossyTile<'a> {
             && self.try_palette()
             && let Some(hist) = block_color_histogram(&self.cfg.src[0], self.cfg.w, px, py, 8, 8)
         {
-            for (palette, pred) in self.rank_luma_palette_candidates::<64>(&hist, px, py, 8, 8, mlam) {
+            for palette in self.rank_luma_palette_candidates(&hist, px, py, 8, 8, mlam) {
                 // Exact bound, as in the rect-leaf palette search.
                 let pal_bits = self.palette_rate_bits(px, py, &palette);
                 let mode = self.mode_bits(px, py, DC_PRED);
                 if rate_cost(mlam, mode + pal_bits) >= eff8 {
                     continue;
                 }
+                let mut pred = [0i32; 64];
+                palette.predict(&mut pred);
                 let mut resid = [0i32; 64];
                 self.k.rd
                     .residual_pred(&mut resid, &pred, &self.cfg.src[0], self.cfg.w, px, py, 8, 8);
@@ -2044,10 +2054,16 @@ impl<'a> LossyTile<'a> {
                     0,
                     &rr[..],
                 );
+                let limit = self.partition_rate_limit(eff8, distortion, mlam);
+                if limit < 0.0 {
+                    continue;
+                }
                 let eff = crate::partition_rd::rd_cost(
                     distortion,
                     mlam,
-                    self.luma_bits(&cf, rate_scan, 8, px, py, DC_PRED, 1) + mode + pal_bits,
+                    self.luma_bits_bounded(&cf, rate_scan, 8, px, py, DC_PRED, 1, limit)
+                        + mode
+                        + pal_bits,
                 );
                 if eff < eff8 {
                     if beats_split(eff) {
@@ -2067,25 +2083,58 @@ impl<'a> LossyTile<'a> {
                 if bounded && eff8 <= eff4_sum {
                     return true;
                 }
-                eff4_sum += self.chroma_partition_weight_at(px + sx, py + sy, 4, 4)
-                    * self.rd_cost_chroma_block(px + sx, py + sy, 4, 4, prdo, false);
+                eff4_sum += self.weighted_chroma_block(px + sx, py + sy, 4, 4, prdo, false);
             }
             return eff8 <= eff4_sum;
         } else if self.cfg.is_422() {
             // Splitting changes chroma from one 4x8 into two paired 4x4s.
             for sy in [0usize, 4] {
-                eff4_sum += self.chroma_partition_weight_at(px, py + sy, 8, 4)
-                    * self.rd_cost_chroma_block(px / 2, py + sy, 4, 4, prdo, false);
+                eff4_sum += self.weighted_chroma_block(px, py + sy, 8, 4, prdo, false);
             }
         }
         eff8 <= eff4_sum
+    }
+
+    /// Compare a child with SPLIT4 on the parent's original cost scale.
+    /// In 4:2:2, splitting replaces one 4x8 chroma block with two 4x4s.
+    /// The difference can be negative, so always finish the luma sum there.
+    fn best_with_split4(&self, bx: usize, by: usize, prdo: f32, best: f32) -> f32 {
+        let bias = crate::tuning::get().split4_bias;
+        let limit = if self.cfg.is_422() {
+            f32::INFINITY
+        } else {
+            best
+        };
+        let mut split = self.rd_cost_split4_luma(
+            bx,
+            by,
+            self.trellis_lambda() * prdo,
+            self.mlam() * prdo,
+            limit,
+            bias,
+        );
+        if self.cfg.is_422() && split.is_finite() {
+            split += self.chroma_partition_weight_at(bx, by, 8, 8)
+                * (self.rd_cost_chroma_block(bx / 2, by, 4, 4, prdo, false)
+                    + self.rd_cost_chroma_block(bx / 2, by + 4, 4, 4, prdo, false)
+                    - self.rd_cost_chroma_block(bx / 2, by, 4, 8, prdo, false));
+        }
+        best.min(split * bias)
     }
 
     /// Best luma cost of coding this 8x8 as four 4x4 (PARTITION_SPLIT at
     /// BL_8X8), extracted from [`Self::prefer_8x8_none`] so parent SPLIT legs
     /// can price the 8-level BEST (min of NONE-8 and SPLIT4) instead of the
     /// forced-NONE upper bound.
-    fn rd_cost_split4_luma(&self, px: usize, py: usize, lam: f32, mlam: f32) -> f32 {
+    fn rd_cost_split4_luma(
+        &self,
+        px: usize,
+        py: usize,
+        lam: f32,
+        mlam: f32,
+        limit: f32,
+        bias: f32,
+    ) -> f32 {
         let key = ((px as u128) << 96)
             | ((py as u128) << 64)
             | ((lam.to_bits() as u128) << 32)
@@ -2153,6 +2202,14 @@ impl<'a> LossyTile<'a> {
         // proxy doesn't track; the emitter computes them exactly).
         let par_tr = py > 0 && px + 8 < self.cfg.w;
         let par_bl = px > 0 && py + 8 < self.cfg.h;
+        // A losing partial sum is specific to this caller's limit. Never
+        // store it in the cache shared with the unbounded leaf decision.
+        let t = crate::tuning::get();
+        let bounded = limit.is_finite()
+            && mlam >= 0.0
+            && bias > 0.0
+            && (!t.proxy_luma_bridge || t.proxy_luma_scale >= 0.0)
+            && crate::partition_rd::luma_satd_scale(self.ctx.aq.base_q, !self.cfg.is_444()) >= 0.0;
         // KNOWN MODELLING BUG.
         // Nothing reconstructs between the four children here: every one
         // predicts from `self.recon`, which still holds PRE-BLOCK pixels inside
@@ -2173,6 +2230,9 @@ impl<'a> LossyTile<'a> {
             .into_iter()
             .enumerate()
         {
+            if bounded && eff4_sum * bias >= limit {
+                return f32::INFINITY;
+            }
             let (bx, by) = (px + sx, py + sy);
             let (sub_tr, sub_bl) = match si {
                 // si 0: both edges are OUTSIDE the 8x8 -> genuinely reconstructed.
@@ -2190,12 +2250,18 @@ impl<'a> LossyTile<'a> {
                 // Match the equipped 4x4 emitter in the target band. The
                 // historical two-mode proxy can miss the leaf's actual winner
                 // and make SPLIT4 look more expensive than it emits.
-                allowed_modes
+                LumaShortlist {
+                    modes: allowed_modes,
+                    flat: self
+                        .uniform_luma_reference(bx, by, 4, 4, sub_tr, sub_bl)
+                        .is_some(),
+                }
             } else {
                 self.rank_luma_modes::<16>(&allowed_modes, bx, by, 4, 4, sub_tr, sub_bl, 2)
             };
             let mut best = f32::INFINITY;
-            for &m in &mode_shortlist {
+            for group in mode_shortlist.groups(true) {
+                let m = group[0];
                 let mut pred = [0i32; 16];
                 if m == DC_PRED {
                     let d =
@@ -2224,7 +2290,7 @@ impl<'a> LossyTile<'a> {
                 self.k.rd
                     .residual_pred(&mut resid, &pred, &self.cfg.src[0], self.cfg.w, bx, by, 4, 4);
                 let (mut cf, tf) = self.k.dct.dct4x4_t(&resid, &self.ctx.quant);
-                trellis_optimize(&mut cf, &tf, dcq, acq, &SCAN_4X4, lam);
+                let rate_scan = trellis_optimize(&mut cf, &tf, dcq, acq, &SCAN_4X4, lam);
                 let rr = self.k.idct.idct_dequant_4x4(&cf, &self.ctx.quant);
                 let distortion = self.luma_partition_distortion(
                     bx,
@@ -2236,56 +2302,62 @@ impl<'a> LossyTile<'a> {
                     0,
                     &rr[..],
                 );
+                // An alternate transform can still win with a different distortion.
+                if !t.split4_decision_txtypes && mlam >= 0.0 && distortion >= best {
+                    continue;
+                }
                 // +mode/skip signaling allowance per 4x4 sub-block
-                let mode_rate = if crate::tuning::get().exact_8x8_mode_rate
-                    && !self.cfg.is_422()
-                    && !self.cfg.is_mono()
-                {
-                    self.mode_bits(bx, by, m)
-                } else {
-                    4.0f32
-                };
-                let mut eff = crate::partition_rd::rd_cost(
-                    distortion,
-                    mlam,
-                    self.luma_bits(&cf, &SCAN_4X4, 4, bx, by, m, 1) + mode_rate,
-                );
-                if crate::tuning::get().split4_decision_txtypes {
-                    for txtp in [4u8, 0] {
-                        let (mut acf, atf) = match txtp {
-                            4 => self.k.dct.adst4x4_t(&resid, &self.ctx.quant),
-                            _ => self.k.dct.idtx4x4_t(&resid, &self.ctx.quant),
-                        };
-                        if txtp == 4 {
-                            trellis_optimize(&mut acf, &atf, dcq, acq, &SCAN_4X4, lam);
-                        }
-                        let arr = match txtp {
-                            4 => self.k.idct.iadst_dequant_4x4(&acf, &self.ctx.quant),
-                            _ => self.k.idct.iidentity_dequant_4x4(&acf, &self.ctx.quant),
-                        };
-                        let adist = self.luma_partition_distortion(
-                            bx,
-                            by,
-                            4,
-                            4,
-                            self.ctx.quant.ac_q() as f32,
-                            &pred[..],
-                            0,
-                            &arr[..],
-                        );
-                        let aeff = crate::partition_rd::rd_cost(
-                            adist,
-                            mlam,
-                            self.luma_bits(&acf, &SCAN_4X4, 4, bx, by, m, txtp as usize)
-                                + mode_rate,
-                        );
-                        if aeff < eff {
-                            eff = aeff;
+                for &m in group {
+                    let mode_rate = if crate::tuning::get().exact_8x8_mode_rate
+                        && !self.cfg.is_422()
+                        && !self.cfg.is_mono()
+                    {
+                        self.mode_bits(bx, by, m)
+                    } else {
+                        4.0f32
+                    };
+                    let mut eff = crate::partition_rd::rd_cost(
+                        distortion,
+                        mlam,
+                        self.luma_bits(&cf, rate_scan, 4, bx, by, m, 1) + mode_rate,
+                    );
+                    if crate::tuning::get().split4_decision_txtypes {
+                        for txtp in [4u8, 0] {
+                            let (mut acf, atf) = match txtp {
+                                4 => self.k.dct.adst4x4_t(&resid, &self.ctx.quant),
+                                _ => self.k.dct.idtx4x4_t(&resid, &self.ctx.quant),
+                            };
+                            if txtp == 4 {
+                                trellis_optimize(&mut acf, &atf, dcq, acq, &SCAN_4X4, lam);
+                            }
+                            let arr = match txtp {
+                                4 => self.k.idct.iadst_dequant_4x4(&acf, &self.ctx.quant),
+                                _ => self.k.idct.iidentity_dequant_4x4(&acf, &self.ctx.quant),
+                            };
+                            let adist = self.luma_partition_distortion(
+                                bx,
+                                by,
+                                4,
+                                4,
+                                self.ctx.quant.ac_q() as f32,
+                                &pred[..],
+                                0,
+                                &arr[..],
+                            );
+                            let aeff = crate::partition_rd::rd_cost(
+                                adist,
+                                mlam,
+                                self.luma_bits(&acf, &SCAN_4X4, 4, bx, by, m, txtp as usize)
+                                    + mode_rate,
+                            );
+                            if aeff < eff {
+                                eff = aeff;
+                            }
                         }
                     }
-                }
-                if eff < best {
-                    best = eff;
+                    if eff < best {
+                        best = eff;
+                    }
                 }
             }
             eff4_sum += best;
@@ -2452,6 +2524,31 @@ impl<'a> LossyTile<'a> {
         let (dcq, acq) = (self.ctx.cquant.dc_q() as f32, self.ctx.cquant.ac_q() as f32);
         let lam = self.trellis_lambda() * prdo;
         let mlam = self.mlam_c() * prdo;
+        let price = |plane, resid: &[i32; N], pred: &[i32], dc| {
+            // A perfect prediction has zero distortion and pays the same
+            // context-dependent all-zero price as a fully coded trial.
+            let (distortion, bits) = if resid[0] == 0 && self.k.rd.all_zero_i32(resid) {
+                (
+                    0.0,
+                    self.chroma_rect_bits(resid, &scan[..1], cw, ch, plane, cx, cy),
+                )
+            } else {
+                let (mut cf, tf) = fwd(resid, &self.ctx.cquant);
+                let rate_scan = trellis_optimize(&mut cf, &tf, dcq, acq, scan, lam);
+                let src = self.src_blk(plane, cx, cy, cw, ch);
+                let error = if rate_scan.len() == 1 && cf[0] == 0 {
+                    self.k.rd.chroma_sse(src, self.cfg.bd, pred, dc, &[])
+                } else {
+                    let rr = inv(&cf, &self.ctx.cquant);
+                    self.k.rd.chroma_sse(src, self.cfg.bd, pred, dc, &rr)
+                };
+                (
+                    error,
+                    self.chroma_rect_bits(&cf, rate_scan, cw, ch, plane, cx, cy),
+                )
+            };
+            crate::partition_rd::rd_cost(self.proxy_chroma_wsse(distortion), mlam, bits)
+        };
         // Stage 1 is DC-only for every partition candidate; `refine` adds the
         // CfL leg and is paid only for the shortlist of candidates that are
         // still in contention (see `rd_choice_16`). A flat DC-mode fee was
@@ -2466,15 +2563,7 @@ impl<'a> LossyTile<'a> {
                 let mut resid = [0i32; N];
                 self.k.rd
                     .residual_dc(&mut resid, &self.cfg.src[plane], self.cfg.cw, cx, cy, cw, ch, dc);
-                let (mut cf, tf) = fwd(&resid, &self.ctx.cquant);
-                let rate_scan = trellis_optimize(&mut cf, &tf, dcq, acq, scan, lam);
-                let rr = inv(&cf, &self.ctx.cquant);
-                let distortion = self.k.rd.chroma_sse(self.src_blk(plane, cx, cy, cw, ch), self.cfg.bd, &[], dc, &rr);
-                planes[plane - 1] = crate::partition_rd::rd_cost(
-                    self.proxy_chroma_wsse(distortion),
-                    mlam,
-                    self.chroma_rect_bits(&cf, rate_scan, cw, ch, plane, cx, cy),
-                );
+                planes[plane - 1] = price(plane, &resid, &[], dc);
             }
             let mut dc_total = planes[0] + planes[1];
             // Every emitted chroma leaf signals one uv_mode symbol, which this
@@ -2490,7 +2579,15 @@ impl<'a> LossyTile<'a> {
             if crate::tuning::get().chroma_uv_mode_bits {
                 dc_total += rate_cost(mlam, self.uv_mode_bits(DC_PRED, DC_PRED, None));
             }
-            ChromaProxy { preds: dc_preds, planes, dc: dc_total, refined: None }
+            let (sx, sy) = (self.cfg.chroma.sub_x(), self.cfg.chroma.sub_y());
+            let weight = self.chroma_partition_weight_at(cx << sx, cy << sy, cw << sx, ch << sy);
+            ChromaProxy {
+                weight,
+                preds: dc_preds,
+                planes,
+                dc: dc_total,
+                refined: None,
+            }
         });
         if !refine {
             return score;
@@ -2533,15 +2630,7 @@ impl<'a> LossyTile<'a> {
             let mut resid = [0i32; N];
             self.k.rd
                 .residual_pred_blk(&mut resid, &cpred, csrc);
-            let (mut cf, tf) = fwd(&resid, &self.ctx.cquant);
-            let rate_scan = trellis_optimize(&mut cf, &tf, dcq, acq, scan, lam);
-            let rr = inv(&cf, &self.ctx.cquant);
-            let distortion = self.k.rd.chroma_sse(self.src_blk(plane, cx, cy, cw, ch), self.cfg.bd, &cpred, 0, &rr);
-            cfl_body += crate::partition_rd::rd_cost(
-                self.proxy_chroma_wsse(distortion),
-                mlam,
-                self.chroma_rect_bits(&cf, rate_scan, cw, ch, plane, cx, cy),
-            );
+            cfl_body += price(plane, &resid, &cpred, 0);
         }
         // Signaling enters as a DELTA so the two legs stay comparable on the
         // same baseline (`dc_total` carries no uv_mode fee either). The true
@@ -2558,6 +2647,25 @@ impl<'a> LossyTile<'a> {
         score
     }
 
+    /// Reuse the source moments along with the DC trial across partition
+    /// families and the second (CfL) pass over the same rectangle.
+    fn weighted_chroma_block(
+        &self,
+        px: usize,
+        py: usize,
+        lw: usize,
+        lh: usize,
+        prdo: f32,
+        refine: bool,
+    ) -> f32 {
+        if self.cfg.is_mono() {
+            return 0.0;
+        }
+        let (sx, sy) = (self.cfg.chroma.sub_x(), self.cfg.chroma.sub_y());
+        let score = self.chroma_proxy(px >> sx, py >> sy, lw >> sx, lh >> sy, prdo, refine);
+        score.weight * score.cost(refine)
+    }
+
     fn rd_cost_chroma_block(
         &self,
         cx: usize,
@@ -2570,12 +2678,7 @@ impl<'a> LossyTile<'a> {
         if self.cfg.is_mono() {
             return 0.0;
         }
-        let score = self.chroma_proxy(cx, cy, cw, ch, prdo, refine);
-        if refine {
-            score.refined.expect("refinement requested")
-        } else {
-            score.dc
-        }
+        self.chroma_proxy(cx, cy, cw, ch, prdo, refine).cost(refine)
     }
 
     fn chroma_proxy(
@@ -2777,8 +2880,7 @@ impl<'a> LossyTile<'a> {
         if self.cfg.is_mono() {
             return 0.0;
         }
-        let sub_x = self.cfg.chroma.sub_x();
-        let sub_y = self.cfg.chroma.sub_y();
+        let (sub_x, sub_y) = (self.cfg.chroma.sub_x(), self.cfg.chroma.sub_y());
         let blocks: &[(usize, usize, usize, usize)] = match part {
             Part16::Intrabc => unreachable!("IntraBC has no intra chroma partition"),
             Part16::None => &[(0, 0, luma_dim, luma_dim)],
@@ -2864,15 +2966,7 @@ impl<'a> LossyTile<'a> {
         blocks
             .iter()
             .map(|&(ox, oy, lw, lh)| {
-                self.chroma_partition_weight_at(px + ox, py + oy, lw, lh)
-                    * self.rd_cost_chroma_block(
-                        (px + ox) >> sub_x,
-                        (py + oy) >> sub_y,
-                        lw >> sub_x,
-                        lh >> sub_y,
-                        prdo,
-                        refine,
-                    )
+                self.weighted_chroma_block(px + ox, py + oy, lw, lh, prdo, refine)
             })
             .sum::<f32>()
     }
@@ -3030,17 +3124,8 @@ impl<'a> LossyTile<'a> {
         let (px, py) = (x8 * 8, y8 * 8);
         let prdo = self.perceptual_rd_scale(px, py, 16);
         let part_lam = self.mlam() * prdo;
-        let (sub_x, sub_y) = (self.cfg.chroma.sub_x(), self.cfg.chroma.sub_y());
         let chroma = |ox: usize, oy: usize, lw: usize, lh: usize| {
-            self.chroma_partition_weight_at(px + ox, py + oy, lw, lh)
-                * self.rd_cost_chroma_block(
-                    (px + ox) >> sub_x,
-                    (py + oy) >> sub_y,
-                    lw >> sub_x,
-                    lh >> sub_y,
-                    prdo,
-                    false,
-                )
+            self.weighted_chroma_block(px + ox, py + oy, lw, lh, prdo, false)
         };
         let child = |ox: usize, oy: usize| -> f32 {
             let (bx, by) = (px + ox, py + oy);
@@ -3052,16 +3137,7 @@ impl<'a> LossyTile<'a> {
             {
                 best = best.min(ibc);
             }
-            let mut s4 =
-                self.rd_cost_split4_luma(bx, by, self.trellis_lambda() * prdo, self.mlam() * prdo);
-            if self.cfg.is_422() && s4.is_finite() {
-                // 4:2:2 pair conversion the luma-only split4 price misses.
-                s4 += self.chroma_partition_weight_at(bx, by, 8, 8)
-                    * (self.rd_cost_chroma_block(bx / 2, by, 4, 4, prdo, false)
-                        + self.rd_cost_chroma_block(bx / 2, by + 4, 4, 4, prdo, false)
-                        - self.rd_cost_chroma_block(bx / 2, by, 4, 8, prdo, false));
-            }
-            best.min(s4 * tune.split4_bias) + chroma(ox, oy, 8, 8)
+            self.best_with_split4(bx, by, prdo, best) + chroma(ox, oy, 8, 8)
         };
         let (c1x, c1y) = if horz { (8, 0) } else { (0, 8) };
         let rd_split = rate_cost(part_lam, self.edge_partition_bits(3, x8, y8, horz, true))
@@ -3263,12 +3339,12 @@ impl<'a> LossyTile<'a> {
             let bias = rect16_bias();
             let mut rejected = true;
             if horz_on && part_budget != 0 {
-                let luma = self.rd_cost_horz(px, py, thr, lhb, prdo);
+                let luma = self.rd_cost_rect16_pair(px, py, false, thr, lhb, prdo, bias, rd_none);
                 horz_price = Some(luma);
                 rejected = luma * bias >= rd_none;
             }
             if rejected && full_part_rdo && tune.rect16_vert_444 && rect_tier && part_budget != 0 {
-                let luma = self.rd_cost_vert(px, py, thr, lhb, prdo);
+                let luma = self.rd_cost_rect16_pair(px, py, true, thr, lhb, prdo, bias, rd_none);
                 vert_price = Some(luma);
                 rejected = luma * bias >= rd_none;
             }
@@ -3317,18 +3393,7 @@ impl<'a> LossyTile<'a> {
                 none8 = none8.min(ibc8);
             }
             if split4_ok {
-                let mut s4 =
-                    self.rd_cost_split4_luma(bx, by, self.trellis_lambda() * prdo, self.mlam() * prdo);
-                if self.cfg.is_422() && s4.is_finite() {
-                    // 4:2:2 pair conversion the luma-only split4 price misses:
-                    // splitting turns the child's one 4x8 chroma into two
-                    // paired 4x4s.
-                    s4 += self.chroma_partition_weight_at(bx, by, 8, 8)
-                        * (self.rd_cost_chroma_block(bx / 2, by, 4, 4, prdo, false)
-                            + self.rd_cost_chroma_block(bx / 2, by + 4, 4, 4, prdo, false)
-                            - self.rd_cost_chroma_block(bx / 2, by, 4, 8, prdo, false));
-                }
-                none8.min(s4 * crate::tuning::get().split4_bias)
+                self.best_with_split4(bx, by, prdo, none8)
             } else {
                 none8
             }
@@ -3438,7 +3503,9 @@ impl<'a> LossyTile<'a> {
         let rd_horz = if !horz_on || !refine_part(Part16::Horz) {
             f32::INFINITY
         } else {
-            let luma = horz_price.unwrap_or_else(|| self.rd_cost_horz(px, py, thr, lhb, prdo));
+            let luma = horz_price.unwrap_or_else(|| {
+                self.rd_cost_rect16_pair(px, py, false, thr, lhb, prdo, rect_bias, best_complete)
+            });
             if luma * rect_bias >= best_complete {
                 f32::INFINITY
             } else {
@@ -3450,7 +3517,9 @@ impl<'a> LossyTile<'a> {
         let rd_vert = if !vert_on || !refine_part(Part16::Vert) {
             f32::INFINITY
         } else {
-            let luma = vert_price.unwrap_or_else(|| self.rd_cost_vert(px, py, thr, lhb, prdo));
+            let luma = vert_price.unwrap_or_else(|| {
+                self.rd_cost_rect16_pair(px, py, true, thr, lhb, prdo, rect_bias, best_complete)
+            });
             if luma * rect_bias >= best_complete {
                 f32::INFINITY
             } else {
