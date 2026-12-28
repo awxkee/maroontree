@@ -148,27 +148,15 @@ fn screen_frame_gate(
     // Stage 1: per 16x16 block, is it palette-exact (few colours), and how
     // many colours does it hold at all (lenient pre-screen for stage 2).
     let (n16x, n16y) = (w8 / 16, h8 / 16);
-    // Per 16-row band: palette-exact / lenient 16x16 flags plus the window
-    // hash of every non-flat aligned 8x8 (a cheap aligned-duplicate count
-    // completes the pre-screen for UI/text frames whose antialiased 16x16
-    // blocks hold more than 16 colours).
-    let bands = pool.map_indexed(pool.width(), n16y, |row| -> (Vec<bool>, u32, Vec<u32>) {
+    let bands = pool.map_indexed(pool.width(), n16y, |row| {
         let mut few = Vec::with_capacity(n16x);
         let mut lenient = 0u32;
-        let mut hashes = Vec::with_capacity(n16x * 4);
         for col in 0..n16x {
             let colors = screen_color_count(luma, w8, col * 16, row * 16, 16, bd, 16);
             lenient += u32::from(colors.is_some());
             few.push(colors.is_some_and(|n| n <= 8));
-            for (ox, oy) in [(0, 0), (8, 0), (0, 8), (8, 8)] {
-                let (x, y) = (col * 16 + ox, row * 16 + oy);
-                let first = luma[y * w8 + x];
-                if (0..8).any(|j| luma[(y + j) * w8 + x..][..8].iter().any(|&v| v != first)) {
-                    hashes.push(LossyIbcIndex::hash8(luma, w8, x, y));
-                }
-            }
         }
-        (few, lenient, hashes)
+        (few, lenient)
     });
     let total16 = (n16x * n16y).max(1) as f32;
     let few16 = bands
@@ -178,20 +166,34 @@ fn screen_frame_gate(
     let lenient16: u32 = bands.iter().map(|b| b.1).sum();
     let few_share = few16 as f32 / total16;
     let few_colour = few_share >= t.screen_few_share;
-    let mut seen: HashSet<u32> = HashSet::with_capacity(n16x * n16y * 4);
-    let dup8 = bands
-        .iter()
-        .flat_map(|b| b.2.iter())
-        .filter(|&&h| !seen.insert(h))
-        .count() as f32
-        / (4.0 * total16);
-    drop(seen);
+    // Duplicates matter only when the lenient colour count fell short.
+    // Test the same four aligned 8x8 windows per complete 16x16 block.
     let lenient_share = lenient16 as f32 / total16;
-    if lenient_share < t.ibc_gate_prescreen && dup8 < t.ibc_gate_prescreen {
-        return ScreenGate {
-            ibc_index: None,
-            few_colour,
-        };
+    if lenient_share < t.ibc_gate_prescreen {
+        let hashes = pool.map_indexed(pool.width(), n16y * 2, |row| {
+            let mut hashes = Vec::with_capacity(n16x * 2);
+            let y = row * 8;
+            for x in (0..n16x * 16).step_by(8) {
+                let first = [luma[y * w8 + x]; 8];
+                if (0..8).any(|j| luma[(y + j) * w8 + x..][..8] != first) {
+                    hashes.push(LossyIbcIndex::hash8(luma, w8, x, y));
+                }
+            }
+            hashes
+        });
+        let mut seen = HashSet::with_capacity(n16x * n16y * 4);
+        let dup8 = hashes
+            .iter()
+            .flatten()
+            .filter(|&&h| !seen.insert(h))
+            .count() as f32
+            / (4.0 * total16);
+        if dup8 < t.ibc_gate_prescreen {
+            return ScreenGate {
+                ibc_index: None,
+                few_colour,
+            };
+        }
     }
     // Stage 2: copy gain per 16x16 block. An exact earlier 8x8 window (the
     // IntraBC search's own anchor) proposes a DV; the block's gain is its
@@ -206,24 +208,26 @@ fn screen_frame_gate(
     // bit-cost proxy that prices a sharp edge above a smooth ramp of the same
     // swing, as the transform coder does, and is commensurate with the SSE
     // a copy leaves behind.
-    let sad8 = |x: usize, y: usize| -> u64 {
-        let mut e = 0u64;
+    let energy8 = |x: usize, y: usize| -> u64 {
+        // At 12 bits, 112 differences contribute at most
+        // 112 * 4095^2, which fits in u32.
+        let mut e = 0u32;
         for j in 0..8 {
             let row = &luma[(y + j) * w8 + x..][..8];
             e += row
                 .array_windows::<2>()
-                .map(|p| u64::from(p[0].abs_diff(p[1])).pow(2))
-                .sum::<u64>();
+                .map(|p| u32::from(p[0].abs_diff(p[1])).pow(2))
+                .sum::<u32>();
             if j > 0 {
                 let up = &luma[(y + j - 1) * w8 + x..][..8];
                 e += row
                     .iter()
                     .zip(up)
-                    .map(|(&a, &b)| u64::from(a.abs_diff(b)).pow(2))
-                    .sum::<u64>();
+                    .map(|(&a, &b)| u32::from(a.abs_diff(b)).pow(2))
+                    .sum::<u32>();
             }
         }
-        e
+        u64::from(e)
     };
     let rows = pool.map_indexed(pool.width(), n16y, |row| -> (u64, u64, u32) {
         let py = row * 16;
@@ -231,15 +235,21 @@ fn screen_frame_gate(
         for (col, &parent_few) in bands[row].0.iter().enumerate() {
             let px = col * 16;
             let subs = [(0usize, 0usize), (8, 0), (0, 8), (8, 8)];
-            let energies = subs.map(|(ox, oy)| sad8(px + ox, py + oy));
+            let energies = subs.map(|(ox, oy)| energy8(px + ox, py + oy));
             let mass: u64 = energies.iter().sum();
             if mass == 0 {
                 continue;
             }
             // Best copy residual over the anchors' DVs (first few exact,
             // earlier hits per sub-block; the search itself ranks further).
-            let mut best_res = u64::MAX;
+            // A residual at or above the budget gives zero gain. Starting
+            // there also skips the search if even a perfect copy cannot pay.
+            let budget = mass.saturating_sub(dv_cost);
+            let mut best_res = budget;
             for &(ox, oy) in &subs {
+                if best_res == 0 {
+                    break;
+                }
                 let (sx, sy) = (px + ox, py + oy);
                 let exact = |ax: usize, ay: usize| {
                     (0..8)
@@ -247,7 +257,7 @@ fn screen_frame_gate(
                 };
                 let earlier = |ax: usize, ay: usize| ay + 8 <= sy || (ay <= sy && ax + 8 <= sx);
                 for (ax, ay) in index
-                    .candidates(luma, w8, sx, sy, 8, sy)
+                    .candidates(luma, w8, sx, sy, 8, 0..=sy)
                     .filter(|&(ax, ay)| earlier(ax, ay) && exact(ax, ay))
                     .take(3)
                 {
@@ -263,29 +273,27 @@ fn screen_frame_gate(
                     {
                         continue;
                     }
-                    let res: u64 = (0..16)
-                        .map(|j| {
-                            luma[(py + j) * w8 + px..][..16]
-                                .iter()
-                                .zip(&luma[(ry + j) * w8 + rx..][..16])
-                                .map(|(&a, &b)| u64::from(a.abs_diff(b)).pow(2))
-                                .sum::<u64>()
-                        })
-                        .sum();
+                    let mut res = 0u64;
+                    for j in 0..16 {
+                        let a = &luma[(py + j) * w8 + px..][..16];
+                        let b = &luma[(ry + j) * w8 + rx..][..16];
+                        res += u64::from(
+                            a.iter()
+                                .zip(b)
+                                .map(|(&x, &y)| u32::from(x.abs_diff(y)).pow(2))
+                                .sum::<u32>(),
+                        );
+                        if res >= best_res {
+                            break;
+                        }
+                    }
                     best_res = best_res.min(res);
                     if best_res == 0 {
                         break;
                     }
                 }
-                if best_res == 0 {
-                    break;
-                }
             }
-            let g = if best_res == u64::MAX {
-                0
-            } else {
-                mass.saturating_sub(best_res).saturating_sub(dv_cost)
-            };
+            let g = budget - best_res;
             if g > 0 {
                 gain += g;
                 copied += 1;
@@ -324,5 +332,20 @@ fn screen_frame_gate(
     ScreenGate {
         ibc_index: ibc_pays.then_some(index),
         few_colour,
+    }
+}
+
+#[test]
+fn screen_gate_handles_maximum_12bit_gradient() {
+    let w = 64;
+    let luma = (0..w * w)
+        .map(|i| if (i + i / w) % 2 == 0 { 0 } else { 4095 })
+        .collect();
+    let src = [luma, vec![], vec![]];
+    for threads in [1, 4] {
+        let pool = crate::par::Pool::new(threads);
+        let gate = screen_frame_gate(&src, w, w, 1, 1, 12, 80, &pool);
+        assert!(gate.few_colour);
+        assert!(gate.ibc_index.is_some());
     }
 }

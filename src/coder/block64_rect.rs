@@ -875,7 +875,7 @@ impl<'a> LossyTile<'a> {
             let (mode, delta, pal) = self.rd_pick_rect64(px, py, vert, have_tr, have_bl, prdo);
             let pal_pred = pal.as_ref().map(|p| {
                 let mut pred = vec![0i32; lw * lh];
-                palette_pred(&mut pred, lw, &p.colors, &p.packed_map, lw, lh);
+                p.predict(&mut pred);
                 pred
             });
             self.rect64_luma_pass(

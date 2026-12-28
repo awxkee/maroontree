@@ -27,6 +27,20 @@
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
+/// Group modes with identical predictions so partition proxies can share
+/// the transform, trellis and distortion. Syntax costs remain per mode.
+struct LumaShortlist {
+    modes: FixedList<usize, 13>,
+    flat: bool,
+}
+
+impl LumaShortlist {
+    /// A coupled luma/chroma trial needs separate buffers for every mode.
+    fn groups(&self, reuse: bool) -> impl Iterator<Item = &[usize]> {
+        self.modes.chunks(if reuse && self.flat { 13 } else { 1 })
+    }
+}
+
 impl<'a> LossyTile<'a> {
     fn emit_filter_intra(
         &mut self,
@@ -95,6 +109,79 @@ impl<'a> LossyTile<'a> {
         self.ctx.l_uv_mode[by4..l_end].fill(mode as u8);
     }
 
+    fn uniform_luma_reference(
+        &self,
+        px: usize,
+        py: usize,
+        w: usize,
+        h: usize,
+        have_tr: bool,
+        have_bl: bool,
+    ) -> Option<i32> {
+        self.uniform_reference(0, px, py, w, h, self.cfg.h, have_tr, have_bl)
+    }
+
+    /// All angles, edge filters and smooth predictors preserve a constant
+    /// reference. Include the corner and the real part of both extensions.
+    #[allow(clippy::too_many_arguments)]
+    fn uniform_reference(
+        &self,
+        plane: usize,
+        px: usize,
+        py: usize,
+        w: usize,
+        h: usize,
+        height: usize,
+        have_tr: bool,
+        have_bl: bool,
+    ) -> Option<i32> {
+        if px == 0 || py == 0 {
+            return None;
+        }
+        let stride = if plane == 0 { self.cfg.w } else { self.cfg.cw };
+        let edge = &self.ctx.recon[plane][(py - 1) * stride + px - 1..];
+        let value = edge[0];
+        let top = w + if have_tr {
+            w.min(h).min(stride.saturating_sub(px + w))
+        } else {
+            0
+        };
+        let left = h + if have_bl {
+            w.min(h).min(height.saturating_sub(py + h))
+        } else {
+            0
+        };
+        if edge[1..=top].iter().any(|&v| v != value)
+            || (1..=left).any(|y| edge[y * stride] != value)
+        {
+            return None;
+        }
+        Some(i32::from(value))
+    }
+
+    /// The same prediction costs the same for every (mode, delta).
+    /// Preserve separate contributions so either plane can still vary.
+    #[allow(clippy::too_many_arguments)]
+    fn uniform_chroma_costs<const N: usize>(
+        &self,
+        cx: usize,
+        cy: usize,
+        w: usize,
+        h: usize,
+        height: usize,
+        have_tr: bool,
+        have_bl: bool,
+    ) -> [Option<u64>; 2] {
+        [1, 2].map(|plane| {
+            let v = self.uniform_reference(plane, cx, cy, w, h, height, have_tr, have_bl)?;
+            Some(
+                self.k
+                    .rd
+                    .satd_sad_proxy(self.src_blk(plane, cx, cy, w, h), &[v; N], w),
+            )
+        })
+    }
+
     /// AOM-style model-RD first stage: rank every permitted luma predictor in
     /// the prediction domain and send only a small speed-dependent shortlist to
     /// transform, inverse-transform, trellis and coefficient-rate evaluation.
@@ -109,9 +196,60 @@ impl<'a> LossyTile<'a> {
         have_tr: bool,
         have_bl: bool,
         budget: usize,
-    ) -> FixedList<usize, 13> {
-        debug_assert_eq!(N, w * h);
+    ) -> LumaShortlist {
+        self.rank_luma_with_scratch::<false>(
+            modes,
+            px,
+            py,
+            w,
+            h,
+            have_tr,
+            have_bl,
+            budget,
+            &mut [0; N],
+        )
+    }
+
+    /// The square partition proxy ranks by SATD+SAD alone. The ordinary
+    /// shortlist also has the Fast exact-DC exit and sparse-residual slot.
+    #[allow(clippy::too_many_arguments)]
+    fn rank_luma_with_scratch<const PROXY: bool>(
+        &self,
+        modes: &[usize],
+        px: usize,
+        py: usize,
+        w: usize,
+        h: usize,
+        have_tr: bool,
+        have_bl: bool,
+        budget: usize,
+        pred: &mut [i32],
+    ) -> LumaShortlist {
+        debug_assert_eq!(pred.len(), w * h);
         debug_assert!(modes.len() <= 13);
+        let fast_dc = !PROXY && self.cfg.speed == Speed::Fast && self.cfg.sparse_edges;
+        let limit = budget.max(1).min(modes.len());
+        let src = self.src_blk(0, px, py, w, h);
+        if let Some(value) = self.uniform_luma_reference(px, py, w, h, have_tr, have_bl) {
+            // SATD+SAD and centred residual energy both break ties on mode
+            // number. The minimum-energy mode is already first on the list.
+            let mut keep = FixedList::new(DC_PRED);
+            for &mode in modes {
+                keep.push(mode);
+            }
+            keep.as_mut_slice().sort_unstable();
+            keep.truncate(limit);
+            if fast_dc && keep.first() == Some(&DC_PRED) {
+                pred.fill(value);
+                if self.k.rd.satd_sad_proxy(src, pred, w) == 0 {
+                    keep.truncate(1);
+                }
+            }
+            return LumaShortlist {
+                modes: keep,
+                flat: true,
+            };
+        }
         let mut ranked = FixedList::<(u64, usize), 13>::new((0, DC_PRED));
         // Sparse-residual slot (`Tuning::beam_sparse_slot`): per mode, the
         // centred residual energy E_AC = S2 - S1^2/N is what remains after a
@@ -121,10 +259,11 @@ impl<'a> LossyTile<'a> {
         // is pruned even though one coefficient codes it. The min-E_AC mode
         // takes the LAST shortlist slot when it was pruned.
         // Subsampled formats only.
-        let sparse = crate::tuning::get().beam_sparse_slot && (self.cfg.is_420() || self.cfg.is_422());
+        let sparse = !PROXY
+            && crate::tuning::get().beam_sparse_slot
+            && (self.cfg.is_420() || self.cfg.is_422());
         let mut best_eac: (i64, usize) = (i64::MAX, DC_PRED);
         for &mode in modes {
-            let mut pred = [0i32; N];
             if mode == DC_PRED {
                 pred.fill(self.k.intrapred.dc_pred(
                     &self.ctx.recon[0],
@@ -149,24 +288,22 @@ impl<'a> LossyTile<'a> {
                     self.cfg.w,
                     self.cfg.h,
                     self.luma_filter_type(px, py),
-                    &mut pred,
+                    pred,
                     self.cfg.bd,
                 );
             }
-            let src = self.src_blk(0, px, py, w, h);
-            let cost = self.k.rd.satd_sad_proxy(src, &pred, w);
-            if cost == 0
-                && mode == DC_PRED
-                && self.cfg.speed == Speed::Fast
-                && self.cfg.sparse_edges
-            {
+            let cost = self.k.rd.satd_sad_proxy(src, pred, w);
+            if fast_dc && cost == 0 && mode == DC_PRED {
                 let mut exact = FixedList::new(DC_PRED);
                 exact.push(DC_PRED);
-                return exact;
+                return LumaShortlist {
+                    modes: exact,
+                    flat: false,
+                };
             }
             ranked.push((cost, mode));
             if sparse {
-                let (s1, s2, n) = self.k.rd.residual_moments(src, &pred, w);
+                let (s1, s2, n) = self.k.rd.residual_moments(src, pred, w);
                 let eac = if n == 0 { 0 } else { s2 - (s1 * s1) / n };
                 if (eac, mode) < best_eac {
                     best_eac = (eac, mode);
@@ -176,24 +313,18 @@ impl<'a> LossyTile<'a> {
         ranked
             .as_mut_slice()
             .sort_unstable_by_key(|&(model_cost, mode)| (model_cost, mode));
-        let t = 0u64;
-        let best = ranked.first().map_or(0, |&(c, _)| c);
         let mut shortlist = FixedList::new(DC_PRED);
-        let limit = budget.max(1).min(modes.len());
-        for (i, &(cost, mode)) in ranked.iter().enumerate() {
-            if i != 0 && t != 0 && cost * 100 > best * t {
-                break;
-            }
+        for &(_, mode) in &ranked[..limit] {
             shortlist.push(mode);
-            if shortlist.len() == limit {
-                break;
-            }
         }
         if sparse && limit < modes.len() && !shortlist.contains(&best_eac.1) {
             let last = shortlist.len() - 1;
             shortlist.as_mut_slice()[last] = best_eac.1;
         }
-        shortlist
+        LumaShortlist {
+            modes: shortlist,
+            flat: false,
+        }
     }
 
     /// Syntax emitted for an ordinary luma predictor (excluding coefficients).
@@ -287,7 +418,7 @@ impl<'a> LossyTile<'a> {
         let mut out = FixedList::new((DC_PRED, 0));
         let nominal = self.rank_luma_modes::<N>(modes, px, py, w, h, have_tr, have_bl, budget);
         for &mode in modes {
-            if nominal.contains(&mode) {
+            if nominal.modes.contains(&mode) {
                 out.push((mode, 0));
             }
         }
@@ -490,6 +621,7 @@ impl<'a> LossyTile<'a> {
     ) -> DirectionalTopK {
         debug_assert_eq!(N, w * h);
         let ch = if self.cfg.is_420() { self.cfg.h / 2 } else { self.cfg.h };
+        let fixed = self.uniform_chroma_costs::<N>(cx, cy, w, h, ch, have_tr, have_bl);
         let mut top = DirectionalTopK::new();
         let filter_type = self.chroma_filter_type(px, py);
         for &mode in modes {
@@ -499,24 +631,31 @@ impl<'a> LossyTile<'a> {
                 }
             let mut cost = 0u64;
             for plane in 1..=2 {
-                let mut pred = [0i32; N];
-                self.k.intrapred.predict_nd(
-                    mode,
-                    &self.ctx.recon[plane],
-                    self.cfg.cw,
-                    cx,
-                    cy,
-                    w,
-                    h,
-                    have_tr,
-                    have_bl,
-                    self.cfg.cw,
-                    ch,
-                    filter_type,
-                    &mut pred,
-                    self.cfg.bd,
-                );
-                cost += self.k.rd.satd_sad_proxy(self.src_blk(plane, cx, cy, w, h), &pred, w);
+                if let Some(score) = fixed[plane - 1] {
+                    cost += score;
+                } else {
+                    let mut pred = [0i32; N];
+                    self.k.intrapred.predict_nd(
+                        mode,
+                        &self.ctx.recon[plane],
+                        self.cfg.cw,
+                        cx,
+                        cy,
+                        w,
+                        h,
+                        have_tr,
+                        have_bl,
+                        self.cfg.cw,
+                        ch,
+                        filter_type,
+                        &mut pred,
+                        self.cfg.bd,
+                    );
+                    cost += self
+                        .k
+                        .rd
+                        .satd_sad_proxy(self.src_blk(plane, cx, cy, w, h), &pred, w);
+                }
                 // The second plane can only add cost. Earlier modes win ties.
                 if cost >= top.costs[DIRECTIONAL_RDO_TOP_K - 1] {
                     break;
@@ -820,7 +959,14 @@ impl<'a> LossyTile<'a> {
             let prdo = self.perceptual_rd_scale(px, py, 8);
             let mut alt = self.rd_cost_square(px, py, 8, tr, bl, prdo);
             if !self.cfg.is_mono() && ibc < alt {
-                alt = alt.min(self.rd_cost_split4_luma(px, py, self.trellis_lambda() * prdo, self.mlam() * prdo));
+                alt = alt.min(self.rd_cost_split4_luma(
+                    px,
+                    py,
+                    self.trellis_lambda() * prdo,
+                    self.mlam() * prdo,
+                    alt,
+                    1.0,
+                ));
             }
             if ibc < alt {
                 return Part16::Intrabc;

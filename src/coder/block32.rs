@@ -884,14 +884,16 @@ impl<'a> LossyTile<'a> {
             && let Some(hist) = block_color_histogram(&self.cfg.src[0], self.cfg.w, px, py, 32, 32)
             && (joint_large || self.palette_can_win(px, py, 32, mlam, best_eff))
         {
-            for (palette, pred) in
-                self.rank_luma_palette_candidates::<1024>(&hist, px, py, 32, 32, mlam * K_PART_LAMBDA)
+            for palette in
+                self.rank_luma_palette_candidates(&hist, px, py, 32, 32, mlam * K_PART_LAMBDA)
             {
                 let mode_bits = self.mode_bits(px, py, DC_PRED);
                 let pal_bits = self.palette_rate_bits(px, py, &palette);
                 if !joint_large && rate_cost(mlam, mode_bits + pal_bits) >= best_eff {
                     continue;
                 }
+                let mut pred = [0i32; 1024];
+                palette.predict(&mut pred);
                 let mut resid = self.sbuf_i1024();
                 self.k.rd.residual_pred(
                     &mut resid[..],

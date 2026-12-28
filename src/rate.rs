@@ -171,7 +171,7 @@ pub(crate) fn real_block_bits_bounded(cf: &[i32], scan: &[u32], c: &RateCtx, bou
     let (cls, pl, w, h) = (c.cls, c.plane, c.w, c.h);
     let skip_cdf = &c.cdfs.txb_skip[cls][c.skip_ctx];
 
-    let Some(eob) = scan.iter().rposition(|&rc| cf[rc as usize] != 0) else {
+    let Some(eob) = crate::coeffs::last_nonzero(cf, scan) else {
         // All-zero: the block costs exactly one `all_zero = 1` symbol.
         return match c.skip_bits {
             Some((one, _)) => one,

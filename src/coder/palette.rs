@@ -4,13 +4,23 @@ use crate::util::dirty_log2f;
 struct LossyLumaPalette {
     colors: Vec<i32>,
     map: Vec<u8>,
-    packed_map: Vec<u8>,
     width: usize,
     height: usize,
     /// Requested center count, +8 for the dominant-color family, BEFORE
     /// cache snapping. Snapping can merge centers, so the final color count
     /// cannot identify the search candidate for wavefront replay.
     sel: u8,
+}
+
+impl LossyLumaPalette {
+    /// Search and replay already need the unpacked map to price and code
+    /// its symbols. Expand it directly into the contiguous luma predictor.
+    fn predict(&self, dst: &mut [i32]) {
+        debug_assert_eq!(self.map.len(), self.width * self.height);
+        for (pixel, &index) in dst[..self.map.len()].iter_mut().zip(&self.map) {
+            *pixel = self.colors[index as usize];
+        }
+    }
 }
 
 /// Neighbor inputs to a palette estimate. Keep the exact colors and
@@ -193,9 +203,14 @@ struct LossyUvPalette {
     height: usize,
 }
 
-/// Exact chroma palette for a `w`x`h` chroma block at (cx, cy): succeeds iff
-/// the block holds 2..=8 distinct (U, V) sample PAIRS — the palette then
-/// reproduces both planes exactly. 4:4:4 scope (chroma dims == luma dims).
+enum UvPaletteFit {
+    Solid,
+    Exact(LossyUvPalette),
+    TooManyColors,
+}
+
+/// Count distinct (U, V) pairs up to the palette limit. Only overflow
+/// needs the lossy clustering pass, which would reject a solid block.
 fn exact_uv_palette(
     src_u: &[u16],
     src_v: &[u16],
@@ -204,7 +219,7 @@ fn exact_uv_palette(
     cy: usize,
     w: usize,
     h: usize,
-) -> Option<LossyUvPalette> {
+) -> UvPaletteFit {
     // At most 8 distinct pairs by definition of the exact path, so the
     // candidate list is inline rather than a per-call allocation.
     let mut pairs = FixedList::<(i32, i32), 8>::new((0, 0));
@@ -221,14 +236,14 @@ fn exact_uv_palette(
             let p = (u as i32, v as i32);
             if !pairs.contains(&p) {
                 if pairs.len() == 8 {
-                    return None;
+                    return UvPaletteFit::TooManyColors;
                 }
                 pairs.push(p);
             }
         }
     }
     if pairs.len() < 2 {
-        return None;
+        return UvPaletteFit::Solid;
     }
     pairs.as_mut_slice().sort_unstable();
     let mut map = vec![0u8; w * h];
@@ -248,7 +263,7 @@ fn exact_uv_palette(
             *out = pairs.iter().position(|&q| q == p).unwrap_or(0) as u8;
         }
     }
-    Some(LossyUvPalette {
+    UvPaletteFit::Exact(LossyUvPalette {
         u: pairs.iter().map(|&(u, _)| u).collect(),
         v: pairs.iter().map(|&(_, v)| v).collect(),
         map,
@@ -352,9 +367,6 @@ fn uv_center_sets(
                 _ => hist.push((p, 1)),
             }
         }
-        if hist.len() < 2 {
-            return [None; 4];
-        }
         debug_assert!(hist.len() > 8);
         let clustered8 = uv_cluster_centers(hist, w * h, 8);
         let clustered4 = uv_cluster_centers(hist, w * h, 4);
@@ -380,15 +392,17 @@ fn uv_center_sets(
 /// runs [`viterbi_uv_palette_map`], None keeps the nearest-pair map. Built by
 /// `uv_palette_map_opts`; quantiser-only lambda, so search and replay build
 /// the same map.
-type UvMapOpts = Option<([[[f32; 8]; 5]; 7], f32)>;
+type UvMapOpts<'a> = Option<(&'a PaletteMapCosts, f32)>;
 
 impl LossyTile<'_> {
     /// Preserve the trial order for equal-cost palettes at every 4:4:4 size.
     fn uv_palette_candidates(&self, px: usize, py: usize, dim: usize) -> Vec<LossyUvPalette> {
         let (src_u, src_v, stride) = (&self.cfg.src[1], &self.cfg.src[2], self.cfg.w);
         let (w, h) = (dim, dim);
-        if let Some(exact) = exact_uv_palette(src_u, src_v, stride, px, py, w, h) {
-            return vec![exact];
+        match exact_uv_palette(src_u, src_v, stride, px, py, w, h) {
+            UvPaletteFit::Solid => return Vec::new(),
+            UvPaletteFit::Exact(exact) => return vec![exact],
+            UvPaletteFit::TooManyColors => {}
         }
         let sets = uv_center_sets(src_u, src_v, stride, px, py, w, h);
         let opts = self.uv_palette_map_opts();
@@ -444,7 +458,8 @@ fn palette_cache(above: &[i32], left: &[i32], allow_above: bool) -> FixedList<i3
     cache
 }
 
-fn palette_color_ctx(map: &[u8], stride: usize, y: usize, x: usize, size: usize) -> (usize, usize) {
+#[inline]
+fn palette_interior_code(map: &[u8], stride: usize, i: usize) -> usize {
     // Each palette index fits in 3 bits. The rank of a valid symbol
     // depends only on these four indices, independent of palette size.
     static INTERIOR: [u8; 4096] = {
@@ -459,6 +474,14 @@ fn palette_color_ctx(map: &[u8], stride: usize, y: usize, x: usize, size: usize)
         }
         table
     };
+    let key = map[i] as usize
+        | ((map[i - 1] as usize) << 3)
+        | ((map[i - stride] as usize) << 6)
+        | ((map[i - stride - 1] as usize) << 9);
+    INTERIOR[key] as usize
+}
+
+fn palette_color_ctx(map: &[u8], stride: usize, y: usize, x: usize, size: usize) -> (usize, usize) {
     let i = y * stride + x;
     let current = map[i] as usize;
     if x == 0 && y == 0 {
@@ -469,11 +492,7 @@ fn palette_color_ctx(map: &[u8], stride: usize, y: usize, x: usize, size: usize)
         let v = if x > 0 { map[i - 1] } else { map[i - stride] };
         return palette_color_ctx_nb(Some(v as usize), None, 0, current);
     }
-    let key = current
-        | ((map[i - 1] as usize) << 3)
-        | ((map[i - stride] as usize) << 6)
-        | ((map[i - stride - 1] as usize) << 9);
-    let code = INTERIOR[key] as usize;
+    let code = palette_interior_code(map, stride, i);
     debug_assert!(code & 7 < size);
     (code >> 3, code & 7)
 }
@@ -547,17 +566,18 @@ impl PaletteHistogramScratch {
         }
     }
 
-    /// Restore the zero invariant by clearing only values touched by the last
-    /// block, rather than zeroing the complete 16 KiB count table per call.
-    fn clear_touched(&mut self) {
-        for (word, mask) in self.seen.iter_mut().enumerate() {
-            let mut bits = *mask;
+    /// Visit only occupied words, emitting sorted values and clearing
+    /// both levels of the histogram in the same pass.
+    fn drain(&mut self, mut words: u64, mut visit: impl FnMut(i32, u32)) {
+        while words != 0 {
+            let word = words.trailing_zeros() as usize;
+            words &= words - 1;
+            let mut bits = std::mem::take(&mut self.seen[word]);
             while bits != 0 {
-                let bit = bits.trailing_zeros() as usize;
-                self.counts[(word << 6) | bit] = 0;
+                let v = (word << 6) | bits.trailing_zeros() as usize;
                 bits &= bits - 1;
+                visit(v as i32, std::mem::take(&mut self.counts[v]));
             }
-            *mask = 0;
         }
     }
 }
@@ -595,40 +615,51 @@ fn block_color_histogram(
     w: usize,
     h: usize,
 ) -> Option<FixedList<(i32, u32), 64>> {
+    palette_histogram_up_to::<64>(src, stride, px, py, w, h)
+}
+
+/// An exact-only leaf can reject the ninth distinct value immediately.
+fn palette_histogram_up_to<const LIMIT: usize>(
+    src: &[u16],
+    stride: usize,
+    px: usize,
+    py: usize,
+    w: usize,
+    h: usize,
+) -> Option<FixedList<(i32, u32), 64>> {
+    const { assert!(LIMIT <= 64) };
     PALETTE_HISTOGRAM_SCRATCH.with_borrow_mut(|scratch| {
         debug_assert!(scratch.seen.iter().all(|&word| word == 0));
+        let mut words = 0u64;
         let mut distinct = 0usize;
-        for y in 0..h {
-            for &s in &src[(py + y) * stride + px..][..w] {
+        let mut y = 0;
+        while y < h {
+            // Equal source rows contribute the same multiplicity to every bin.
+            let row = &src[(py + y) * stride + px..][..w];
+            let first = y;
+            y += 1;
+            while y < h && row == &src[(py + y) * stride + px..][..w] {
+                y += 1;
+            }
+            let copies = (y - first) as u32;
+            for &s in row {
                 let v = s as usize;
-                let (word, bit) = (v >> 6, v & 63);
-                if scratch.seen[word] & (1u64 << bit) == 0 {
-                    scratch.seen[word] |= 1u64 << bit;
-                    distinct += 1;
-                    if distinct > 64 {
-                        scratch.clear_touched();
+                if scratch.counts[v] == 0 {
+                    if distinct == LIMIT {
+                        scratch.drain(words, |_, _| {});
                         return None;
                     }
+                    let word = v >> 6;
+                    words |= 1u64 << word;
+                    scratch.seen[word] |= 1u64 << (v & 63);
+                    distinct += 1;
                 }
-                scratch.counts[v] += 1;
+                scratch.counts[v] += copies;
             }
-        }
-        if distinct < 2 {
-            scratch.clear_touched();
-            return None;
         }
         let mut hist = FixedList::new((0, 0));
-        for (word, &mask) in scratch.seen.iter().enumerate() {
-            let mut bits = mask;
-            while bits != 0 {
-                let bit = bits.trailing_zeros() as usize;
-                let v = (word << 6) | bit;
-                hist.push((v as i32, scratch.counts[v]));
-                bits &= bits - 1;
-            }
-        }
-        scratch.clear_touched();
-        Some(hist)
+        scratch.drain(words, |v, count| hist.push((v, count)));
+        (distinct >= 2).then_some(hist)
     })
 }
 
@@ -833,7 +864,7 @@ fn lossy_luma_palette(
     w: usize,
     h: usize,
     sel: usize,
-    opts: &PalMapOpts,
+    opts: &PalMapOpts<'_>,
 ) -> Option<LossyLumaPalette> {
     let hist = block_color_histogram(src, stride, px, py, w, h)?;
     let top = sel > 8;
@@ -889,7 +920,7 @@ fn lossy_luma_palette_from(
     h: usize,
     colors: usize,
     top: bool,
-    opts: &PalMapOpts,
+    opts: &PalMapOpts<'_>,
 ) -> Option<LossyLumaPalette> {
     let centers = if top {
         top_palette_centers(hist, colors)?
@@ -910,18 +941,80 @@ fn lossy_luma_palette_from(
     ))
 }
 
+type PaletteMapCosts = [[[f32; 8]; 5]; 7];
+
+fn palette_map_costs(cdfs: &[Vec<Vec<u16>>]) -> Box<PaletteMapCosts> {
+    let mut m = Box::new([[[0f32; 8]; 5]; 7]);
+    for ns in 2..=8usize {
+        for ctx in 0..5 {
+            for (sym, cost) in m[ns - 2][ctx].iter_mut().enumerate().take(ns) {
+                *cost = cdf_cost(&cdfs[ns - 2][ctx], sym);
+            }
+        }
+    }
+    m
+}
+
+/// Preserve the f32 addition order. UV starts with its header already
+/// accumulated, while luma prices the map independently.
+fn palette_map_bits(
+    mut bits: f32,
+    map: &[u8],
+    w: usize,
+    h: usize,
+    ns: usize,
+    tables: &PaletteMapCosts,
+) -> f32 {
+    let costs = tables[ns - 2].as_flattened();
+    bits += dirty_log2f(ns as f32);
+    let map = &map[..w * h];
+    // Walk down-left in coding order. Only the first and last
+    // entries of a diagonal can be on a one-neighbor boundary.
+    for d in 1..w + h - 1 {
+        if d < w {
+            let (_, symbol) = palette_color_ctx(map, w, 0, d, ns);
+            bits += costs[symbol];
+        }
+        // For an interior sample x + y = d, x > 0 and 0 < y < h,
+        // so x runs from min(d - 1, w - 1) down to max(1, d - h + 1).
+        let first = (d - 1).min(w - 1);
+        let end = d.saturating_sub(h);
+        let mut i = (d - first) * w + first;
+        for _ in end..first {
+            bits += costs[palette_interior_code(map, w, i)];
+            i += w - 1;
+        }
+        if d < h {
+            let (_, symbol) = palette_color_ctx(map, w, d, 0, ns);
+            bits += costs[symbol];
+        }
+    }
+    bits
+}
+
+// Source pixels and the map cost tables are immutable for the tile. The
+// final snapped colors (including their order) and lambda can still change.
+#[derive(Hash, PartialEq, Eq)]
+struct PaletteMapKey {
+    rect: (usize, usize, usize, usize),
+    colors: [i32; 8],
+    lambda: u32,
+}
+
+type PaletteMapCache = std::cell::RefCell<HashMap<PaletteMapKey, Vec<u8>>>;
+
 /// How a lossy luma index map is built after the centers are fixed: the
 /// `palette_smooth` tolerance and, when the row Viterbi is on, its cost
 /// tables (`palette_y_color` decision costs, all sizes) and lambda. Built by
 /// `palette_map_opts`; every builder is a deterministic function of
 /// (src, centers, opts), which the wavefront replay relies on.
 #[derive(Clone, Copy)]
-struct PalMapOpts {
+struct PalMapOpts<'a> {
     smooth_t: i32,
-    viterbi: Option<([[[f32; 8]; 5]; 7], f32)>,
+    viterbi: Option<(&'a PaletteMapCosts, f32, &'a PaletteMapCache)>,
 }
 
-impl PalMapOpts {
+impl PalMapOpts<'_> {
     #[cfg(test)]
     fn plain(smooth_t: i32) -> Self {
         Self { smooth_t, viterbi: None }
@@ -996,7 +1089,11 @@ fn viterbi_palette_map(
     costs: &[[f32; 8]; 5],
     lam: f32,
 ) {
-    viterbi_map_core(map, w, h, centers.len(), costs, lam, |x, y, dist| {
+    let same_row = |y: usize| {
+        let i = (py + y) * stride + px;
+        src[i..i + w] == src[i - stride..i - stride + w]
+    };
+    viterbi_map_core(map, w, h, centers.len(), costs, lam, same_row, |x, y, dist| {
         let v = src[(py + y) * stride + px + x] as i32;
         for (d, &c) in dist.iter_mut().zip(centers) {
             let e = (v - c) as f32;
@@ -1022,7 +1119,12 @@ fn viterbi_uv_palette_map(
     costs: &[[f32; 8]; 5],
     lam: f32,
 ) {
-    viterbi_map_core(map, w, h, centers.len(), costs, lam, |x, y, dist| {
+    let same_row = |y: usize| {
+        let i = (cy + y) * stride + cx;
+        src_u[i..i + w] == src_u[i - stride..i - stride + w]
+            && src_v[i..i + w] == src_v[i - stride..i - stride + w]
+    };
+    viterbi_map_core(map, w, h, centers.len(), costs, lam, same_row, |x, y, dist| {
         let o = (cy + y) * stride + cx + x;
         let (u, v) = (src_u[o] as i32, src_v[o] as i32);
         for (d, &(cu, cv)) in dist.iter_mut().zip(centers) {
@@ -1034,6 +1136,7 @@ fn viterbi_uv_palette_map(
 
 /// The row Viterbi shared by the luma and UV maps; `dist(x, y, out)` fills
 /// the squared error of every palette entry at map position (x, y).
+#[allow(clippy::too_many_arguments)]
 fn viterbi_map_core(
     map: &mut [u8],
     w: usize,
@@ -1041,6 +1144,7 @@ fn viterbi_map_core(
     n: usize,
     costs: &[[f32; 8]; 5],
     lam: f32,
+    same_row: impl Fn(usize) -> bool,
     dist_at: impl FnMut(usize, usize, &mut [f32; 8]),
 ) {
     debug_assert!((2..=8).contains(&n));
@@ -1104,6 +1208,7 @@ fn viterbi_map_core(
             h: usize,
             trans: &[[[f32; 8]; 8]],
             back: &mut Vec<[u8; 8]>,
+            same_row: impl Fn(usize) -> bool,
             mut dist_at: impl FnMut(usize, usize, &mut [f32; 8]),
         ) {
             let n = N;
@@ -1113,6 +1218,16 @@ fn viterbi_map_core(
             // The map pass overwrites every backpointer it reads for each row.
             back.resize(w, [0; 8]);
             for y in 0..h {
+                // From the third row onward two identical source rows with
+                // identical upper neighbors have the same costs, decisions
+                // and tie breaks. Row zero has no upper neighbors.
+                let start = y * w;
+                if y >= 2 && same_row(y)
+                    && map[start - w..start] == map[start - 2 * w..start - w]
+                {
+                    map.copy_within(start - w..start, start);
+                    continue;
+                }
                 for x in 0..w {
                     dist_at(x, y, &mut dist);
                     if x == 0 {
@@ -1169,13 +1284,13 @@ fn viterbi_map_core(
             }
         }
         match n {
-            2 => walk::<2>(map, w, h, rows, back, dist_at),
-            3 => walk::<3>(map, w, h, rows, back, dist_at),
-            4 => walk::<4>(map, w, h, rows, back, dist_at),
-            5 => walk::<5>(map, w, h, rows, back, dist_at),
-            6 => walk::<6>(map, w, h, rows, back, dist_at),
-            7 => walk::<7>(map, w, h, rows, back, dist_at),
-            8 => walk::<8>(map, w, h, rows, back, dist_at),
+            2 => walk::<2>(map, w, h, rows, back, same_row, dist_at),
+            3 => walk::<3>(map, w, h, rows, back, same_row, dist_at),
+            4 => walk::<4>(map, w, h, rows, back, same_row, dist_at),
+            5 => walk::<5>(map, w, h, rows, back, same_row, dist_at),
+            6 => walk::<6>(map, w, h, rows, back, same_row, dist_at),
+            7 => walk::<7>(map, w, h, rows, back, same_row, dist_at),
+            8 => walk::<8>(map, w, h, rows, back, same_row, dist_at),
             _ => unreachable!(),
         }
     });
@@ -1243,30 +1358,52 @@ fn lossy_luma_palette_from_centers(
     h: usize,
     centers: Vec<i32>,
     sel: usize,
-    opts: &PalMapOpts,
+    opts: &PalMapOpts<'_>,
 ) -> LossyLumaPalette {
     let n = w * h;
-    let mut map = vec![0u8; n];
-    match &opts.viterbi {
-        Some((tables, lam)) if centers.len() > 1 => {
-            viterbi_palette_map(&mut map, src, stride, px, py, w, h, &centers, &tables[centers.len() - 2], *lam);
+    let map = match opts.viterbi {
+        Some((tables, lam, cache)) if centers.len() > 1 => {
+            let mut colors = [-1; 8];
+            colors[..centers.len()].copy_from_slice(&centers);
+            let key = PaletteMapKey {
+                rect: (px, py, w, h),
+                colors,
+                lambda: lam.to_bits(),
+            };
+            cache
+                .borrow_mut()
+                .entry(key)
+                .or_insert_with(|| {
+                    let mut map = vec![0u8; n];
+                    viterbi_palette_map(
+                        &mut map,
+                        src,
+                        stride,
+                        px,
+                        py,
+                        w,
+                        h,
+                        &centers,
+                        &tables[centers.len() - 2],
+                        lam,
+                    );
+                    map
+                })
+                .clone()
         }
         _ => {
+            let mut map = vec![0u8; n];
             (kmeans.luma_nearest_indices)(src, stride, px, py, w, h, &centers, &mut map);
             if opts.smooth_t > 0 && centers.len() > 1 {
                 let guard = crate::tuning::get().palette_smooth_guard;
                 smooth_palette_map(&mut map, src, stride, px, py, w, h, &centers, opts.smooth_t, guard);
             }
+            map
         }
-    }
-    let (pairs, tail) = map.as_chunks::<2>();
-    let mut packed_map = Vec::with_capacity(n.div_ceil(2));
-    packed_map.extend(pairs.iter().map(|&[lo, hi]| lo | (hi << 4)));
-    packed_map.extend_from_slice(tail);
+    };
     LossyLumaPalette {
         colors: centers,
         map,
-        packed_map,
         width: w,
         height: h,
         sel: sel as u8,
@@ -1398,10 +1535,7 @@ impl<'a> LossyTile<'a> {
         if (py..py + 16).all(|y| src[y * self.cfg.w + px..][..16] == [first; 16]) {
             return None;
         }
-        let hist = block_color_histogram(src, self.cfg.w, px, py, 16, 16)?;
-        if hist.len() > 8 {
-            return None;
-        }
+        let hist = palette_histogram_up_to::<8>(src, self.cfg.w, px, py, 16, 16)?;
         Some(lossy_luma_palette_from_centers(
             &self.k.kmeans,
             src,
@@ -1416,35 +1550,36 @@ impl<'a> LossyTile<'a> {
         ))
     }
 
+    fn luma_palette_cache(&self, px: usize, py: usize) -> FixedList<i32, 16> {
+        palette_cache(
+            &self.ctx.a_palette[px / 4],
+            &self.ctx.l_palette[py / 4],
+            !py.is_multiple_of(64),
+        )
+    }
+
     /// libaom `av1_optimize_palette_colors`: move every center within 4
     /// levels of a neighbor-cache color onto that color, so it is coded as a
     /// 1-bit cache reuse instead of a fresh delta. Collapsed duplicates are
     /// dropped; None if fewer than two colors remain.
     fn snap_palette_to_cache(
         &self,
-        px: usize,
-        py: usize,
+        cache: &[i32],
         mut centers: FixedList<i32, 8>,
     ) -> Option<FixedList<i32, 8>> {
-        let (bx4, by4) = (px / 4, py / 4);
-        let cache = palette_cache(&self.ctx.a_palette[bx4], &self.ctx.l_palette[by4], !py.is_multiple_of(64));
         if cache.is_empty() {
             return Some(centers);
         }
+        // Both lists are sorted. Moving to the nearest eligible cache entry
+        // preserves order, including ties toward the smaller color.
         let thr = 4i32 << (self.cfg.bd - 8);
+        let mut nearest = nearest_scan(cache);
         for c in centers.as_mut_slice() {
-            let mut best = (i32::MAX, *c);
-            for &k in cache.iter() {
-                let d = (*c - k).abs();
-                if d < best.0 {
-                    best = (d, k);
-                }
-            }
-            if best.0 <= thr {
-                *c = best.1;
+            let k = cache[nearest(*c)];
+            if (*c - k).abs() <= thr {
+                *c = k;
             }
         }
-        centers.as_mut_slice().sort_unstable();
         centers.dedup();
         (centers.len() >= 2).then_some(centers)
     }
@@ -1536,6 +1671,13 @@ impl<'a> LossyTile<'a> {
             .sort_unstable_by_key(|&i| (core::cmp::Reverse(hist[i].1), hist[i].0));
         // One exact DP serves all seven sizes (`palette_dp_centers`).
         let dp_sets = self.palette_dp_sets(hist, at);
+        // The two center families and all sizes share one neighbor context.
+        let (px, py, w, h) = at;
+        let cache = self
+            .cfg
+            .screen_frame
+            .then(|| self.luma_palette_cache(px, py));
+        let samples: u32 = hist.iter().map(|&(_, count)| count).sum();
         for (order, (n, top)) in (2..=8).flat_map(|n| [(n, false), (n, true)]).enumerate() {
             let Some(centers) = (if top {
                 if n >= hist.len() {
@@ -1555,9 +1697,8 @@ impl<'a> LossyTile<'a> {
             }) else {
                 continue;
             };
-            let centers = if self.cfg.screen_frame {
-                let (px, py, _, _) = at;
-                match self.snap_palette_to_cache(px, py, centers) {
+            let centers = if let Some(cache) = &cache {
+                match self.snap_palette_to_cache(cache, centers) {
                     Some(c) => c,
                     None => continue,
                 }
@@ -1580,14 +1721,12 @@ impl<'a> LossyTile<'a> {
             // them. Full syntax/RD is still used for every finalist below.
             let mut counts = [0u32; 8];
             let mut sse = 0i64;
-            let mut samples = 0u32;
             let mut nearest = nearest_scan(centers.as_slice());
             for &(v, count) in hist {
                 let idx = nearest(v);
                 let d = v - centers[idx];
                 sse += i64::from(d * d) * i64::from(count);
                 counts[idx] += count;
-                samples += count;
             }
             let entropy_bits = counts[..centers.len()]
                 .iter()
@@ -1601,9 +1740,8 @@ impl<'a> LossyTile<'a> {
             // snapped centers most colors are 1-bit cache reuses, and the flat
             // `n * bd` charge ranked the 7-8 color palettes text needs out of
             // the finalists.
-            let model_bits = if self.cfg.screen_frame {
-                let (px, py, w, h) = at;
-                self.palette_header_bits_for(px, py, w, h, centers.as_slice()) + entropy_bits * 0.5
+            let model_bits = if let Some(cache) = &cache {
+                self.palette_header_bits_for(px, py, w, h, &centers, cache) + entropy_bits * 0.5
             } else {
                 centers.len() as f32 * self.cfg.bd as f32 + entropy_bits * 0.5 + 8.0
             };
@@ -1615,11 +1753,9 @@ impl<'a> LossyTile<'a> {
         ranked
     }
 
-    /// Build every legal palette center set, rank it with histogram-domain
-    /// prediction error plus a compact entropy/header model, then construct
-    /// maps and run exact syntax/transform RD only for the finalists.
-    #[allow(clippy::too_many_arguments)]
-    fn rank_luma_palette_candidates<const N: usize>(
+    /// Rank centers once and build one finalist map at a time. Callers
+    /// can reject a map on syntax cost before expanding its prediction.
+    fn rank_luma_palette_candidates(
         &self,
         hist: &[(i32, u32)],
         px: usize,
@@ -1627,30 +1763,24 @@ impl<'a> LossyTile<'a> {
         w: usize,
         h: usize,
         mlam: f32,
-    ) -> Vec<(LossyLumaPalette, [i32; N])> {
-        debug_assert_eq!(N, w * h);
+    ) -> impl Iterator<Item = LossyLumaPalette> + '_ {
         let ranked = self.rank_palette_centers(hist, mlam, (px, py, w, h));
-        ranked
-            .iter()
-            .take(self.palette_refine_budget())
-            .map(|&(_, order, centers, top)| {
-                let palette = lossy_luma_palette_from_centers(
-                    &self.k.kmeans,
-                    &self.cfg.src[0],
-                    self.cfg.w,
-                    px,
-                    py,
-                    w,
-                    h,
-                    centers.as_slice().to_vec(),
-                    order / 2 + 2 + if top { 8 } else { 0 },
-                    &self.palette_map_opts(),
-                );
-                let mut pred = [0i32; N];
-                palette_pred(&mut pred, w, &palette.colors, &palette.packed_map, w, h);
-                (palette, pred)
-            })
-            .collect()
+        let opts = self.palette_map_opts();
+        (0..ranked.len().min(self.palette_refine_budget())).map(move |i| {
+            let (_, order, centers, top) = ranked[i];
+            lossy_luma_palette_from_centers(
+                &self.k.kmeans,
+                &self.cfg.src[0],
+                self.cfg.w,
+                px,
+                py,
+                w,
+                h,
+                centers.as_slice().to_vec(),
+                order / 2 + 2 + if top { 8 } else { 0 },
+                &opts,
+            )
+        })
     }
 
     /// Whole-64 / rect64 palette leaves (`Tuning::palette64`): screen frames
@@ -1676,7 +1806,7 @@ impl<'a> LossyTile<'a> {
         h: usize,
         mlam: f32,
         take: usize,
-        opts: &PalMapOpts,
+        opts: &PalMapOpts<'_>,
     ) -> Vec<(LossyLumaPalette, Vec<i32>)> {
         let ranked = self.rank_palette_centers(hist, mlam, (px, py, w, h));
         ranked
@@ -1696,7 +1826,7 @@ impl<'a> LossyTile<'a> {
                     opts,
                 );
                 let mut pred = vec![0i32; w * h];
-                palette_pred(&mut pred, w, &palette.colors, &palette.packed_map, w, h);
+                palette.predict(&mut pred);
                 (palette, pred)
             })
             .collect()
@@ -1709,16 +1839,6 @@ impl<'a> LossyTile<'a> {
     /// available here.
     fn palette_region_bound(&self, px: usize, py: usize, w: usize, h: usize, mlam: f32) -> f32 {
         if !self.palette_big_enabled() {
-            return f32::INFINITY;
-        }
-        let Some(hist) = block_color_histogram(&self.cfg.src[0], self.cfg.w, px, py, w, h) else {
-            return f32::INFINITY;
-        };
-        // EXACT palettes only (<= 8 values): the bound is then tight (zero
-        // residual) and the leaf is pure header/map-border consolidation.
-        // Lossy 64 palettes measured as area theft from IntraBC / DC children
-        // on n_bbscreen (+0.5..+1.2%) with a slight SS2 loss.
-        if hist.len() > 8 {
             return f32::INFINITY;
         }
         // Memoized like the `rd_cost_square` bracket: (dist, bits) pairs per
@@ -1736,25 +1856,32 @@ impl<'a> LossyTile<'a> {
         let pairs = if let Some(pairs) = cached {
             pairs
         } else {
-            let acq = self.ctx.quant.ac_q() as f32;
+            // Large shapes admit only exact palettes. Lossy palettes took
+            // area from IntraBC and DC children on n_bbscreen. Cache the
+            // negative result as well for flat blocks and excess colors.
             let mut pairs = [(f32::INFINITY, 0.0f32); 3];
-            for (i, (p, pred)) in self
-                .rank_luma_palette_candidates_dyn(
-                    &hist,
-                    px,
-                    py,
-                    w,
-                    h,
-                    mlam,
-                    palette_proxy_finalists(),
-                    &self.palette_map_opts_proxy(),
-                )
-                .into_iter()
-                .enumerate()
+            if let Some(hist) =
+                palette_histogram_up_to::<8>(&self.cfg.src[0], self.cfg.w, px, py, w, h)
             {
-                let dist = self.luma_partition_distortion(px, py, w, h, acq, &pred, 0, &[]);
-                let bits = self.mode_bits(px, py, DC_PRED) + self.palette_rate_bits(px, py, &p);
-                pairs[i] = (dist, bits);
+                let acq = self.ctx.quant.ac_q() as f32;
+                for (i, (p, pred)) in self
+                    .rank_luma_palette_candidates_dyn(
+                        &hist,
+                        px,
+                        py,
+                        w,
+                        h,
+                        mlam,
+                        palette_proxy_finalists(),
+                        &self.palette_map_opts_proxy(),
+                    )
+                    .into_iter()
+                    .enumerate()
+                {
+                    let dist = self.luma_partition_distortion(px, py, w, h, acq, &pred, 0, &[]);
+                    let bits = self.mode_bits(px, py, DC_PRED) + self.palette_rate_bits(px, py, &p);
+                    pairs[i] = (dist, bits);
+                }
             }
             self.memo.pal_est_cache
                 .borrow_mut()
@@ -1781,12 +1908,10 @@ impl<'a> LossyTile<'a> {
         if !self.palette_big_enabled() {
             return Vec::new();
         }
-        let Some(hist) = block_color_histogram(&self.cfg.src[0], self.cfg.w, px, py, w, h) else {
+        let Some(hist) = palette_histogram_up_to::<8>(&self.cfg.src[0], self.cfg.w, px, py, w, h)
+        else {
             return Vec::new();
         };
-        if hist.len() > 8 {
-            return Vec::new();
-        }
         self.rank_luma_palette_candidates_dyn(&hist, px, py, w, h, mlam, 2, &self.palette_map_opts())
     }
 
@@ -1839,7 +1964,7 @@ impl<'a> LossyTile<'a> {
     /// plain index-error, not wSSE; quantiser only, no perceptual anchor)
     /// so the map stays a function of (position, selector): the lambda-free
     /// palette memos and the wavefront replay both depend on that.
-    fn palette_map_opts(&self) -> PalMapOpts {
+    fn palette_map_opts(&self) -> PalMapOpts<'_> {
         if self.cfg.speed == Speed::Fast {
             return PalMapOpts {
                 smooth_t: 0,
@@ -1853,8 +1978,17 @@ impl<'a> LossyTile<'a> {
             t.palette_viterbi_444
         };
         let on = k > 0.0 && self.palette_viterbi_frame();
-        let viterbi = on.then(|| (**self.pal_y_cost_tables(), self.mlam() * k));
-        PalMapOpts { smooth_t: self.palette_smooth_t(), viterbi }
+        let viterbi = on.then(|| {
+            (
+                self.pal_y_cost_tables(),
+                self.mlam() * k,
+                &self.memo.palette_maps,
+            )
+        });
+        PalMapOpts {
+            smooth_t: self.palette_smooth_t(),
+            viterbi,
+        }
     }
 
     /// `Tuning::palette_viterbi_screen_only`: whether this frame runs the
@@ -1870,38 +2004,44 @@ impl<'a> LossyTile<'a> {
     /// UV index-map options (`Tuning::palette_viterbi_uv`; UV palettes are
     /// 4:4:4-only). Lambda = the chroma decision base `min(mlam, mlam_c)`,
     /// quantiser only, so replay re-derives the identical map.
-    fn uv_palette_map_opts(&self) -> UvMapOpts {
+    fn uv_palette_map_opts(&self) -> UvMapOpts<'_> {
         let k = crate::tuning::get().palette_viterbi_uv;
         let on = k > 0.0 && !(!self.cfg.is_444()) && self.palette_viterbi_frame();
-        on.then(|| (**self.pal_uv_cost_tables(), self.mlam().min(self.mlam_c()) * k))
+        on.then(|| {
+            (
+                self.pal_uv_cost_tables(),
+                self.mlam().min(self.mlam_c()) * k,
+            )
+        })
     }
 
     /// [`Self::pal_y_cost_tables`] for `palette_uv_color`, from the same
     /// pinned frame-initial snapshot.
-    fn pal_uv_cost_tables(&self) -> std::cell::Ref<'_, Box<[[[f32; 8]; 5]; 7]>> {
-        {
-            let mut slot = self.model.pal_uv_cost.borrow_mut();
-            if slot.is_none() {
-                let c = self.model.pal_cdfs.as_deref().unwrap_or_else(|| self.dcdf());
-                let mut m = Box::new([[[0f32; 8]; 5]; 7]);
-                for ns in 2..=8usize {
-                    for ctx in 0..5 {
-                        for (sym, cost) in m[ns - 2][ctx].iter_mut().enumerate().take(ns) {
-                            *cost = cdf_cost(&c.palette_uv_color[ns - 2][ctx], sym);
-                        }
-                    }
-                }
-                *slot = Some(m);
-            }
-        }
-        std::cell::Ref::map(self.model.pal_uv_cost.borrow(), |o| {
-            o.as_ref().expect("initialized above")
+    fn pal_uv_cost_tables(&self) -> &PaletteMapCosts {
+        self.model.pal_uv_cost.get_or_init(|| {
+            let c = self
+                .model
+                .pal_cdfs
+                .as_deref()
+                .unwrap_or_else(|| self.dcdf());
+            palette_map_costs(&c.palette_uv_color)
         })
+    }
+
+    /// UV search stays pinned for replay, but map pricing uses the current
+    /// snapshot. Both can share a table until the first CDF switch.
+    fn pal_uv_rate_tables(&self) -> &PaletteMapCosts {
+        if self.model.pal_cdfs.is_none() {
+            return self.pal_uv_cost_tables();
+        }
+        self.model
+            .pal_uv_rate
+            .get_or_init(|| palette_map_costs(&self.dcdf().palette_uv_color))
     }
 
     /// [`Self::palette_map_opts`] for the partition proxy's palette estimates
     /// (`palette_viterbi_proxy` false keeps nearest + smoothing there).
-    fn palette_map_opts_proxy(&self) -> PalMapOpts {
+    fn palette_map_opts_proxy(&self) -> PalMapOpts<'_> {
         let mut o = self.palette_map_opts();
         if !crate::tuning::get().palette_viterbi_proxy {
             o.viterbi = None;
@@ -1910,24 +2050,14 @@ impl<'a> LossyTile<'a> {
     }
 
     /// Flat per-tile `palette_y_color` decision-cost tables (see field doc).
-    fn pal_y_cost_tables(&self) -> std::cell::Ref<'_, Box<[[[f32; 8]; 5]; 7]>> {
-        {
-            let mut slot = self.model.pal_y_cost.borrow_mut();
-            if slot.is_none() {
-                let c = self.model.pal_cdfs.as_deref().unwrap_or_else(|| self.dcdf());
-                let mut m = Box::new([[[0f32; 8]; 5]; 7]);
-                for ns in 2..=8usize {
-                    for ctx in 0..5 {
-                        for (sym, cost) in m[ns - 2][ctx].iter_mut().enumerate().take(ns) {
-                            *cost = cdf_cost(&c.palette_y_color[ns - 2][ctx], sym);
-                        }
-                    }
-                }
-                *slot = Some(m);
-            }
-        }
-        std::cell::Ref::map(self.model.pal_y_cost.borrow(), |o| {
-            o.as_ref().expect("initialized above")
+    fn pal_y_cost_tables(&self) -> &PaletteMapCosts {
+        self.model.pal_y_cost.get_or_init(|| {
+            let c = self
+                .model
+                .pal_cdfs
+                .as_deref()
+                .unwrap_or_else(|| self.dcdf());
+            palette_map_costs(&c.palette_y_color)
         })
     }
 
@@ -1955,10 +2085,25 @@ impl<'a> LossyTile<'a> {
     /// symbols, color-cache reuse flags and the color-delta header. A true
     /// component of the exact rate (the index map only ever adds bits).
     fn palette_header_bits(&self, px: usize, py: usize, p: &LossyLumaPalette) -> f32 {
-        self.palette_header_bits_for(px, py, p.width, p.height, &p.colors)
+        self.palette_header_bits_for(
+            px,
+            py,
+            p.width,
+            p.height,
+            &p.colors,
+            &self.luma_palette_cache(px, py),
+        )
     }
 
-    fn palette_header_bits_for(&self, px: usize, py: usize, width: usize, height: usize, colors: &[i32]) -> f32 {
+    fn palette_header_bits_for(
+        &self,
+        px: usize,
+        py: usize,
+        width: usize,
+        height: usize,
+        colors: &[i32],
+        cache: &[i32],
+    ) -> f32 {
         let (bx4, by4) = (px / 4, py / 4);
         let c = self.dcdf();
         let bctx = palette_bsize_ctx(width, height);
@@ -1972,27 +2117,27 @@ impl<'a> LossyTile<'a> {
             + usize::from(!self.ctx.l_palette[by4].is_empty());
         let mut bits = cdf_cost(&c.palette_y_mode[bctx][mctx], 1)
             + cdf_cost(&c.palette_y_size[bctx], colors.len() - 2);
-        let cache = palette_cache(
-            &self.ctx.a_palette[bx4],
-            &self.ctx.l_palette[by4],
-            !py.is_multiple_of(64),
-        );
-        let mut found = 0;
-        for &cv in &cache {
-            if found == colors.len() {
+        // Merge the sorted sets once. The flags end early only if every
+        // requested color came from the cache. Keep the individual f32 adds.
+        let mut out = FixedList::<u32, 8>::new(0);
+        let mut next = 0;
+        for &cv in cache {
+            if next == colors.len() && out.is_empty() {
                 break;
             }
-            bits += 1.0; // reuse flag, p = 1/2 bypass
-            found += usize::from(colors.binary_search(&cv).is_ok());
-        }
-        let mut out = FixedList::<u32, 8>::new(0);
-        for &color in colors {
-            if cache.binary_search(&color).is_err() {
-                out.push(color as u32);
+            bits += 1.0;
+            while next < colors.len() && colors[next] < cv {
+                out.push(colors[next] as u32);
+                next += 1;
+            }
+            if next < colors.len() && colors[next] == cv {
+                next += 1;
             }
         }
-        if let Some(&first) = out.first() {
-            let _ = first;
+        for &color in &colors[next..] {
+            out.push(color as u32);
+        }
+        if !out.is_empty() {
             bits += self.cfg.bd as f32;
             if out.len() > 1 {
                 let max_delta = out.array_windows::<2>().map(|w| w[1] - w[0]).max().unwrap();
@@ -2021,20 +2166,14 @@ impl<'a> LossyTile<'a> {
     /// rest context-coded on the diagonal (the diagonal ORDER is kept — f32
     /// summation is order-sensitive and this must stay bit-identical).
     fn palette_index_bits(&self, p: &LossyLumaPalette) -> f32 {
-        let ns = p.colors.len();
-        let tables = self.pal_y_cost_tables();
-        let costs = &tables[ns - 2];
-        let mut bits = dirty_log2f(ns as f32);
-        for diagonal in 1..p.width + p.height - 1 {
-            let first_x = diagonal.min(p.width - 1);
-            let last_x = diagonal.saturating_sub(p.height - 1);
-            for x in (last_x..=first_x).rev() {
-                let y = diagonal - x;
-                let (ctx, symbol) = palette_color_ctx(&p.map, p.width, y, x, ns);
-                bits += costs[ctx][symbol];
-            }
-        }
-        bits
+        palette_map_bits(
+            0.0,
+            &p.map,
+            p.width,
+            p.height,
+            p.colors.len(),
+            self.pal_y_cost_tables(),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2297,18 +2436,14 @@ impl<'a> LossyTile<'a> {
         }
         bits += uv_u_new_colors_bits(&out, bd);
         bits += uv_v_plane_plan(&up.v, bd).0;
-        let ns = up.u.len();
-        bits += dirty_log2f(ns as f32);
-        for diagonal in 1..up.width + up.height - 1 {
-            let first_x = diagonal.min(up.width - 1);
-            let last_x = diagonal.saturating_sub(up.height - 1);
-            for x in (last_x..=first_x).rev() {
-                let y = diagonal - x;
-                let (ctx, symbol) = palette_color_ctx(&up.map, up.width, y, x, ns);
-                bits += cdf_cost(&c.palette_uv_color[ns - 2][ctx], symbol);
-            }
-        }
-        bits
+        palette_map_bits(
+            bits,
+            &up.map,
+            up.width,
+            up.height,
+            up.u.len(),
+            self.pal_uv_rate_tables(),
+        )
     }
 
     fn emit_palette_uv_map(&mut self, p: &LossyUvPalette) {
@@ -2347,6 +2482,26 @@ mod palette_generalization_tests {
     use super::*;
 
     #[test]
+    fn uv_palette_distinguishes_solid_exact_and_overflow() {
+        let u = [31; 64];
+        let mut v = [10; 64];
+        assert!(matches!(
+            exact_uv_palette(&u, &v, 8, 0, 0, 8, 8),
+            UvPaletteFit::Solid
+        ));
+        v[56..63].copy_from_slice(&[17, 16, 15, 14, 13, 12, 11]);
+        let UvPaletteFit::Exact(p) = exact_uv_palette(&u, &v, 8, 0, 0, 8, 8) else {
+            panic!("eight distinct pairs must fit");
+        };
+        assert_eq!(&p.map[56..], &[7, 6, 5, 4, 3, 2, 1, 0]);
+        v[63] = 18;
+        assert!(matches!(
+            exact_uv_palette(&u, &v, 8, 0, 0, 8, 8),
+            UvPaletteFit::TooManyColors
+        ));
+    }
+
+    #[test]
     fn uv_candidates_preserve_center_order_and_ties() {
         // Sixteen equally frequent pairs. Nearest-center ties go to the
         // lower index, and dominant pairs use the lexicographic tie break.
@@ -2376,6 +2531,86 @@ mod palette_generalization_tests {
         }
         // Quantiles that land on the same pair reject the clustering.
         assert!(uv_cluster_centers(&[((0, 0), 63), ((4095, 4095), 1)], 64, 4).is_none());
+    }
+
+    #[test]
+    fn viterbi_cache_uses_the_rectangle_centers_and_exact_lambda() {
+        let src = std::array::from_fn(|_| (0..32 * 32).map(|i| (i % 23) as u16).collect());
+        let tile = LossyTile::new(Chroma::I444, 120, 8, 32, 32, &src, QmLevels::FLAT);
+        let tables = tile.pal_y_cost_tables();
+        let cache = &tile.memo.palette_maps;
+        for (x, w, h, colors, lam) in [
+            (0, 8, 16, vec![0, 12], 1.0f32),
+            (8, 8, 16, vec![0, 12], 1.0),
+            (0, 16, 8, vec![0, 12], 1.0),
+            (0, 8, 16, vec![0, 12], 1.0f32.next_up()),
+            (0, 8, 16, vec![0, 12, 22], 1.0),
+        ] {
+            let opts = PalMapOpts {
+                smooth_t: 0,
+                viterbi: Some((tables, lam, cache)),
+            };
+            let mut expected = vec![0; w * h];
+            viterbi_palette_map(
+                &mut expected,
+                &src[0],
+                32,
+                x,
+                0,
+                w,
+                h,
+                &colors,
+                &tables[colors.len() - 2],
+                lam,
+            );
+            let previous = cache.borrow().len();
+            for selector in [2, 10] {
+                let p = lossy_luma_palette_from_centers(
+                    &tile.k.kmeans,
+                    &src[0],
+                    32,
+                    x,
+                    0,
+                    w,
+                    h,
+                    colors.clone(),
+                    selector,
+                    &opts,
+                );
+                assert_eq!(p.map, expected);
+                assert_eq!(p.sel, selector as u8);
+                assert_eq!(cache.borrow().len(), previous + 1);
+            }
+        }
+        tile.clear_sb_rd_caches();
+        assert!(cache.borrow().is_empty());
+    }
+
+    #[test]
+    fn snapping_preserves_sorted_centers_and_lower_ties() {
+        let src = std::array::from_fn(|_| vec![0; 32 * 32]);
+        for bd in [8, 10, 12] {
+            let tile = LossyTile::new(Chroma::I444, 120, bd, 32, 32, &src, QmLevels::FLAT);
+            let step = 1i32 << (bd - 8);
+            let cache = [4, 12, 25, 60].map(|v| v * step);
+            for start in 0..60 {
+                let mut centers = FixedList::new(0);
+                let mut expected = Vec::new();
+                for i in 0..8 {
+                    let v = (start + 2 * i) * step;
+                    centers.push(v);
+                    let &k = cache.iter().min_by_key(|&&k| (v - k).abs()).unwrap();
+                    expected.push(if (v - k).abs() <= 4 * step { k } else { v });
+                }
+                expected.sort_unstable();
+                expected.dedup();
+                let got = tile.snap_palette_to_cache(&cache, centers);
+                assert_eq!(
+                    got.as_ref().map(|c| c.as_slice()),
+                    (expected.len() >= 2).then_some(expected.as_slice())
+                );
+            }
+        }
     }
 
     #[test]
@@ -2411,7 +2646,7 @@ mod palette_generalization_tests {
                 let mode = tile.mode_bits(8, 8, DC_PRED);
                 assert!(!tile.palette_can_win(8, 8, dim, 1.0, mode + f32::from(bd)));
                 for colors in [&[0, 1][..], &[0, 4, 255]] {
-                    let header = tile.palette_header_bits_for(8, 8, dim, dim, colors);
+                    let header = tile.palette_header_bits_for(8, 8, dim, dim, colors, &[]);
                     assert!(tile.palette_can_win(8, 8, dim, 1.0, mode + header));
                 }
                 tile.ctx.l_palette[2] = vec![0, 1];
@@ -2466,14 +2701,101 @@ mod palette_generalization_tests {
                     continue;
                 }
                 let hist = block_color_histogram(&src[0], 32, 8, 8, 16, 16).unwrap();
-                let (ranked, pred) = tile
-                    .rank_luma_palette_candidates::<256>(&hist, 8, 8, 16, 16, 1.0)
-                    .pop()
+                let ranked = tile
+                    .rank_luma_palette_candidates(&hist, 8, 8, 16, 16, 1.0)
+                    .next()
                     .unwrap();
+                let mut pred = [0i32; 256];
+                ranked.predict(&mut pred);
                 assert_eq!(exact.unwrap(), ranked);
                 for (i, value) in pred.into_iter().enumerate() {
                     assert_eq!(value, i32::from(src[0][(8 + i / 16) * 32 + 8 + i % 16]));
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_rows_and_early_histogram_exits_restore_all_bins() {
+        for n in [1, 2, 8, 9, 64, 65, 8, 2] {
+            let mut plane = [0u16; 24 * 16];
+            let mut counts = std::collections::BTreeMap::new();
+            for y in 0..16 {
+                for x in 0..16 {
+                    // Repeated rows, nonzero origin and values in every
+                    // bitset word, including the top bit of the last word.
+                    let v = 4095 - 63 * (((y / 3) * 16 + x) % n) as u16;
+                    plane[y * 24 + x + 3] = v;
+                    *counts.entry(i32::from(v)).or_insert(0u32) += 1;
+                }
+            }
+            let expected: Vec<_> = counts.into_iter().collect();
+            let exact = palette_histogram_up_to::<8>(&plane, 24, 3, 0, 16, 16);
+            let general = block_color_histogram(&plane, 24, 3, 0, 16, 16);
+            for (result, limit) in [(exact, 8), (general, 64)] {
+                assert_eq!(
+                    result.as_deref(),
+                    (2..=limit).contains(&n).then_some(expected.as_slice()),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn uv_map_pricing_follows_cdf_switches_while_search_stays_pinned() {
+        let src = std::array::from_fn(|_| vec![0; 64 * 64]);
+        let mut tile = LossyTile::new(Chroma::I444, 120, 8, 64, 64, &src, QmLevels::FLAT);
+        let initial = *tile.pal_uv_rate_tables();
+        let map: Vec<_> = (0..64).map(|i| ((i / 3) % 2) as u8).collect();
+        for prob in [12345, 25000] {
+            let mut cdfs = Cdfs::new(0);
+            cdfs.palette_uv_color[0][0][0] = prob;
+            tile.switch_decision_cdfs(std::sync::Arc::new(cdfs), true);
+            assert_eq!(tile.pal_uv_cost_tables(), &initial);
+            let header = 93.17f32;
+            let mut bits = header + dirty_log2f(2.0);
+            for d in 1usize..15 {
+                for x in (d.saturating_sub(7)..=d.min(7)).rev() {
+                    let (ctx, sym) = palette_color_ctx(&map, 8, d - x, x, 2);
+                    bits += cdf_cost(&tile.dcdf().palette_uv_color[0][ctx], sym);
+                }
+            }
+            let cached = palette_map_bits(header, &map, 8, 8, 2, tile.pal_uv_rate_tables());
+            assert_eq!(cached.to_bits(), bits.to_bits());
+        }
+    }
+
+    #[test]
+    fn palette_index_cost_keeps_diagonal_addition_order() {
+        let src = std::array::from_fn(|_| vec![0; 64 * 64]);
+        let tile = LossyTile::new(Chroma::I444, 120, 8, 64, 64, &src, QmLevels::FLAT);
+        for (w, h) in [
+            (4, 16),
+            (16, 4),
+            (8, 8),
+            (8, 16),
+            (16, 8),
+            (32, 64),
+            (64, 32),
+            (64, 64),
+        ] {
+            for n in 2..=8 {
+                let p = LossyLumaPalette {
+                    width: w,
+                    height: h,
+                    colors: (0..n as i32).collect(),
+                    map: (0..w * h).map(|i| ((i ^ (i / w * 7)) % n) as u8).collect(),
+                    sel: n as u8,
+                };
+                let costs = &tile.pal_y_cost_tables()[n - 2];
+                let mut bits = dirty_log2f(n as f32);
+                for d in 1..w + h - 1 {
+                    for x in (d.saturating_sub(h - 1)..=d.min(w - 1)).rev() {
+                        let (ctx, sym) = palette_color_ctx(&p.map, w, d - x, x, n);
+                        bits += costs[ctx][sym];
+                    }
+                }
+                assert_eq!(tile.palette_index_bits(&p).to_bits(), bits.to_bits());
             }
         }
     }
@@ -2503,7 +2825,7 @@ mod palette_generalization_tests {
         .expect("exact palette");
         assert_eq!(p.colors, vec![10, 80, 150, 220]);
         let mut pred = vec![0i32; 256];
-        palette_pred(&mut pred, 16, &p.colors, &p.packed_map, 16, 16);
+        p.predict(&mut pred);
         for y in 0..16 {
             for x in 0..16 {
                 assert_eq!(
@@ -2843,13 +3165,45 @@ mod ctx_tests {
         ] {
             costs[0][1] = penalty;
             let mut map = vec![0; width];
-            viterbi_map_core(&mut map, width, 1, 2, &costs, lambda, |x, _, out| {
+            viterbi_map_core(&mut map, width, 1, 2, &costs, lambda, |_| false, |x, _, out| {
                 out[0] = if x == 1 { 1.0 } else { 0.0 };
                 out[1] = if x == 0 { 100.0 } else { 0.0 };
             });
             assert_eq!(map[0], 0);
             assert_eq!(map[1], second);
         }
+    }
+
+    #[test]
+    fn viterbi_reuses_rows_only_after_the_upper_context_stabilizes() {
+        // Identical input can still alternate between indices when matching
+        // the upper neighbor costs more than switching to the other one.
+        for (penalty, expected, visits) in [
+            (1.0, [0, 1, 0, 1, 0], 5),
+            (0.0, [0, 0, 0, 0, 0], 2),
+        ] {
+            let mut costs = [[0.0; 8]; 5];
+            costs[0][0] = penalty;
+            let mut map = [0; 5];
+            let mut count = 0;
+            viterbi_map_core(&mut map, 1, 5, 2, &costs, 1.0, |_| true, |_, _, out| {
+                count += 1;
+                out.fill(0.0);
+            });
+            assert_eq!(map, expected);
+            assert_eq!(count, visits);
+        }
+    }
+
+    #[test]
+    fn viterbi_row_reuse_checks_both_chroma_planes() {
+        let centers = [(0, 0), (0, 10), (10, 10)];
+        let costs = [[0.0; 8]; 5];
+        let u = [0, 0, 0, 0, 0, 10, 10, 10];
+        let v = [0, 0, 10, 10, 10, 10, 10, 10];
+        let mut map = [0; 8];
+        viterbi_uv_palette_map(&mut map, &u, &v, 1, 0, 0, 1, 8, &centers, &costs, 1.0);
+        assert_eq!(map, [0, 0, 1, 1, 1, 2, 2, 2]);
     }
 
     #[test]
@@ -2860,7 +3214,7 @@ mod ctx_tests {
         for n in 2..=8usize {
             let dist = |p: usize, i: usize| ((p * 13 + i * 5 + p * i) % 9) as f32;
             let mut got = [0u8; 9];
-            viterbi_map_core(&mut got, 3, 3, n, &costs, 2.0, |x, y, out| {
+            viterbi_map_core(&mut got, 3, 3, n, &costs, 2.0, |_| false, |x, y, out| {
                 *out = std::array::from_fn(|i| dist(y * 3 + x, i));
             });
             let mut expected = [0u8; 9];

@@ -720,6 +720,7 @@ impl<'a> LossyTile<'a> {
         debug_assert_eq!(w * w, N);
         let (cx, cy) = (px / 2, py / 2);
         let src = [1, 2].map(|plane| self.src_blk(plane, cx, cy, w, w));
+        let fixed = self.uniform_chroma_costs::<N>(cx, cy, w, w, ch, have_tr, have_bl);
         let filter = self.chroma_filter_type(px, py);
         let k = (crate::tuning::get().uv8_joint_k as usize).clamp(1, 12);
         let angles = self.cfg.speed.try_angle_deltas_av1(w * 2, self.cfg.base_q_idx);
@@ -730,12 +731,29 @@ impl<'a> LossyTile<'a> {
             'candidate: for delta in -radius..=radius {
                 let mut cost = 0u64;
                 for (ci, &block) in src.iter().enumerate() {
-                    let mut pred = [0i32; N];
-                    self.k.intrapred.predict_nd_ad(
-                        mode, delta, &self.ctx.recon[ci + 1], self.cfg.cw, cx, cy,
-                        w, w, have_tr, have_bl, self.cfg.cw, ch, filter, &mut pred, self.cfg.bd,
-                    );
-                    cost += self.k.rd.satd_sad_proxy(block, &pred, w);
+                    if let Some(score) = fixed[ci] {
+                        cost += score;
+                    } else {
+                        let mut pred = [0i32; N];
+                        self.k.intrapred.predict_nd_ad(
+                            mode,
+                            delta,
+                            &self.ctx.recon[ci + 1],
+                            self.cfg.cw,
+                            cx,
+                            cy,
+                            w,
+                            w,
+                            have_tr,
+                            have_bl,
+                            self.cfg.cw,
+                            ch,
+                            filter,
+                            &mut pred,
+                            self.cfg.bd,
+                        );
+                        cost += self.k.rd.satd_sad_proxy(block, &pred, w);
+                    }
                     if cost >= cutoff {
                         continue 'candidate;
                     }
@@ -752,7 +770,7 @@ impl<'a> LossyTile<'a> {
                 top[pos] = entry;
                 if top.len() == k {
                     cutoff = top[k - 1].0;
-                    if cutoff == 0 {
+                    if cutoff == 0 || (fixed[0].is_some() && fixed[1].is_some()) {
                         return top;
                     }
                 }
@@ -936,14 +954,16 @@ impl<'a> LossyTile<'a> {
                 && let Some(hist) = block_color_histogram(&self.cfg.src[0], self.cfg.w, px, py, 8, 8)
                 && (joint_luma_uv_enabled() || self.palette_can_win(px, py, 8, mlam, best_eff))
             {
-                for (palette, pred) in
-                    self.rank_luma_palette_candidates::<64>(&hist, px, py, 8, 8, mlam * K_PART_LAMBDA)
+                for palette in
+                    self.rank_luma_palette_candidates(&hist, px, py, 8, 8, mlam * K_PART_LAMBDA)
                 {
                     let mode_bits = self.mode_bits(px, py, DC_PRED);
                     let pal_bits = self.palette_rate_bits(px, py, &palette);
                     if !joint_luma_uv_enabled() && rate_cost(mlam, mode_bits + pal_bits) >= best_eff {
                         continue;
                     }
+                    let mut pred = [0i32; 64];
+                    palette.predict(&mut pred);
                     let mut resid = [0i32; 64];
                     self.k.rd
                         .residual_pred(&mut resid, &pred, &self.cfg.src[0], self.cfg.w, px, py, 8, 8);

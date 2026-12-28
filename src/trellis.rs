@@ -95,7 +95,7 @@ pub(crate) fn trellis_optimize_ctx<'s>(
     if lambda0 <= 0.0 {
         return scan;
     }
-    let Some(eu) = scan.iter().rposition(|&rc| cf[rc as usize] != 0) else {
+    let Some(eu) = crate::coeffs::last_nonzero(cf, scan) else {
         return &scan[..scan.len().min(1)];
     };
     let weights = crate::quant::trellis_qm_weights(qm_level, plane != 0, w, h);
@@ -658,6 +658,9 @@ pub(crate) fn trellis_optimize_ctx<'s>(
             rate_cost(lambda, eob_coeff_cost(e, m)) + distw(e, scan[e] as usize, m as i32)
         };
 
+        // Every possible earlier ending, including DC and skip, pays at
+        // least the accumulated zero suffix with nonnegative costs.
+        let bounded = band_t >= 0.0 && lambda >= 0.0 && tun.trellis_zero_bits >= 0.0;
         if reprice_on {
             // Repricing needs random access to each individual distortion.
             suf0[m] = 0.0;
@@ -866,18 +869,11 @@ pub(crate) fn trellis_optimize_ctx<'s>(
                 suf0[eu] = distortions(scan[eu] as usize, tilts[eu].1).1;
             }
 
-            // Visit late terminals first. The suffix alone bounds every
-            // earlier terminal because rates and distortions are nonnegative.
-            // Retain the full walk for unconstrained tuning parameters.
-            let bounded = band_t >= 0.0 && lambda >= 0.0;
+            // Visit late terminals first. Once the suffix alone rules out
+            // the rest, even DC and skip need no further accumulation.
             let mut acc = 0.0f32;
             for e in (1..m).rev() {
                 if bounded && acc > best_cost {
-                    // Finish the exact DC-only and skip costs without
-                    // fetching any more scan positions or AC levels.
-                    for &zero in suf0[1..=e].iter().rev() {
-                        acc += zero;
-                    }
                     break;
                 }
                 let suffix = acc;
@@ -915,7 +911,7 @@ pub(crate) fn trellis_optimize_ctx<'s>(
             suf0[0] += acc;
         }
         // EOB at DC (only DC nonzero) and the all-zero (txb_skip) alternative.
-        if dc_m != 0 {
+        if dc_m != 0 && !(bounded && suf0[1] > best_cost) {
             // eob == 0 codes the DC token off `eob_base[0]` and its ladder off
             // `br_tok[0]` (see `encode_dc_tail` and the rate twin); the AC
             // levels still sitting in `levels` are exactly the ones this
@@ -1002,7 +998,7 @@ pub(crate) fn trellis_optimize<'s>(
     let lambda = scaled_trellis_lambda(dc_q, ac_q, lambda0);
     let (dc_q2, ac_q2) = (dc_q * dc_q, ac_q * ac_q);
 
-    let Some(eob_idx) = scan.iter().rposition(|&rc| cf[rc as usize] != 0) else {
+    let Some(eob_idx) = crate::coeffs::last_nonzero(cf, scan) else {
         return &scan[..scan.len().min(1)]; // already all-zero
     };
 
@@ -1017,11 +1013,11 @@ pub(crate) fn trellis_optimize<'s>(
         static SCRATCH: std::cell::RefCell<(Vec<f32>, Vec<f32>)> =
             const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
     }
-    SCRATCH.with_borrow_mut(|(suf0, dist_cur)| {
+    SCRATCH.with_borrow_mut(|(dist_zero, dist_cur)| {
         // The distortion kernel overwrites the active prefix on every call.
         if dist_cur.len() < m {
             dist_cur.resize(m, 0.0);
-            suf0.resize(m + 1, 0.0);
+            dist_zero.resize(m, 0.0);
         }
         // Step A also produces the distortion of the chosen and zero levels.
         // Keep the original scan length even if rounding drops the last level.
@@ -1032,15 +1028,8 @@ pub(crate) fn trellis_optimize<'s>(
             dc_q2,
             ac_q2,
             lambda,
-            (dist_cur, &mut suf0[..m]),
+            (dist_cur, &mut dist_zero[..m]),
         );
-        // Accumulate the zero-level suffix in place, in the original order.
-        suf0[m] = 0.0;
-        let mut suffix = 0.0f32;
-        for zero in suf0[..m].iter_mut().rev() {
-            suffix += *zero;
-            *zero = suffix;
-        }
         // All coded scans fit in 32×32. Build on the target to preserve
         // f_fmlaf rounding both with and without fused multiply-add.
         let eob_sig = |e: usize| -> f32 {
@@ -1050,29 +1039,35 @@ pub(crate) fn trellis_optimize<'s>(
         };
 
         static EOB_COSTS: std::sync::OnceLock<[f32; 1024]> = std::sync::OnceLock::new();
-        let eob_costs = EOB_COSTS.get_or_init(|| std::array::from_fn(eob_sig));
+        let eob_costs = &EOB_COSTS.get_or_init(|| std::array::from_fn(eob_sig))[..m];
+        // Keep the original prefix order. Reuse each distortion slot for
+        // the cost up to this position, excluding its terminal rate.
+        let mut pre = 0.0f32;
+        for (&rc, cur) in scan[..m].iter().zip(&mut dist_cur[..m]) {
+            let level = cf[rc as usize].unsigned_abs();
+            let base = pre + *cur;
+            *cur = if level == 0 { f32::INFINITY } else { base };
+            pre = base + rate_cost(lambda, coef_rate_bits(level));
+        }
+        // Earlier candidates and skip cannot beat the suffix alone. The
+        // reverse walk prefers the earliest finite terminal on equal cost.
+        let skip_rate = rate_cost(lambda, crate::tuning::get().trellis_zero_bits);
+        let bounded = lambda >= 0.0 && skip_rate >= 0.0;
         let mut best_e: i32 = -1;
         let mut best_cost = f32::INFINITY;
-        let mut pre = 0.0f32; // interior cost of coefficients strictly before e
-        for (e, (((&rc, &cur), &suffix), &eob)) in scan[..m]
-            .iter()
-            .zip(dist_cur.iter())
-            .zip(&suf0[1..])
-            .zip(&eob_costs[..m])
-            .enumerate()
-        {
-            let level = cf[rc as usize].unsigned_abs();
-            let base = pre + cur;
-            let cost = base + rate_cost(lambda, eob) + suffix;
-            // Only nonzero coefficients can terminate a block. Evaluate
-            // both comparisons so the hot loop can use conditional selects.
-            if (level != 0) & (cost < best_cost) {
+        let mut suffix = 0.0f32;
+        for e in (0..m).rev() {
+            let cost = dist_cur[e] + rate_cost(lambda, eob_costs[e]) + suffix;
+            if cost < best_cost || (best_e >= 0 && cost == best_cost) {
                 best_cost = cost;
                 best_e = e as i32;
             }
-            pre = base + rate_cost(lambda, coef_rate_bits(level));
+            suffix += dist_zero[e];
+            if bounded && suffix > best_cost {
+                break;
+            }
         }
-        let skip_cost = suf0[0] + rate_cost(lambda, crate::tuning::get().trellis_zero_bits); // zero everything + the txb_skip flag
+        let skip_cost = suffix + skip_rate;
         if best_e < 0 || skip_cost < best_cost {
             for &rc32 in scan[..m].iter() {
                 cf[rc32 as usize] = 0;
@@ -1237,6 +1232,65 @@ mod tests {
             cf[rc] = (sign * mag.round()) as i32;
         }
         (tf, cf)
+    }
+
+    #[test]
+    fn reverse_eob_search_matches_all_forward_endings() {
+        let scan = &crate::tables::SCAN_4X4;
+
+        // Enumerate endings in increasing order and independently sum each
+        // discarded tail. The zero-step case ties every ending with skip.
+        for (dc, ac) in [(0.0, 0.0), (20.0, 25.0), (200.0, 220.0)] {
+            let lambda = scaled_trellis_lambda(dc, ac, TRELLIS_LAMBDA0);
+            for seed in 0..256 {
+                let tf = std::array::from_fn::<_, 16, _>(|i| {
+                    let v = (i * 37 + seed * (i + 13)) % 101;
+                    (v as f32 - 50.0) / (4 + seed % 70) as f32
+                });
+                let mut cf = tf.map(|v| v.round() as i32);
+                let mut expected = cf;
+                let mut cur = [0.0; 16];
+                let mut zero = [0.0; 16];
+                let m = scan
+                    .iter()
+                    .rposition(|&i| cf[i as usize] != 0)
+                    .map_or(1, |e| e + 1);
+                trellis_round_down_scan(
+                    &mut expected,
+                    &tf,
+                    &scan[..m],
+                    dc * dc,
+                    ac * ac,
+                    lambda,
+                    (&mut cur, &mut zero),
+                );
+                let tail = |i| zero[i..m].iter().rev().fold(0.0, |s, &v| s + v);
+                let mut prefix = 0.0;
+                let mut best = f32::INFINITY;
+                let mut len = 0;
+                for e in 0..m {
+                    let level = expected[scan[e] as usize].unsigned_abs();
+                    let bin = (usize::BITS - e.leading_zeros()) as usize;
+                    let bits = f_fmlaf(bin as f32, 0.9, bin.saturating_sub(2) as f32 + 2.0);
+                    prefix += cur[e];
+                    let cost = prefix + rate_cost(lambda, bits) + tail(e + 1);
+                    if level != 0 && cost < best {
+                        best = cost;
+                        len = e + 1;
+                    }
+                    prefix += rate_cost(lambda, coef_rate_bits(level));
+                }
+                if tail(0) + rate_cost(lambda, crate::tuning::get().trellis_zero_bits) < best {
+                    len = 0;
+                }
+                for &rc in &scan[len..] {
+                    expected[rc as usize] = 0;
+                }
+                let got = trellis_optimize(&mut cf, &tf, dc, ac, scan, TRELLIS_LAMBDA0);
+                assert_eq!(got, &scan[..len.max(1)]);
+                assert_eq!(cf, expected, "seed={seed}, dc={dc}");
+            }
+        }
     }
 
     // Trellis only zeroes past the EOB and lowers magnitudes toward |tf|; it never

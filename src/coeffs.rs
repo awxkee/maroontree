@@ -170,13 +170,95 @@ fn precomputed_ac_contexts_match_coefficient_coder() {
     }
 }
 
+// Map each storage index to its rank in the diagonal order.
+const fn scan_ranks<const N: usize>(scan: &[u32; N]) -> [u32; N] {
+    let mut ranks = [0; N];
+    let mut i = 0;
+    while i < N {
+        ranks[scan[i] as usize] = i as u32;
+        i += 1;
+    }
+    ranks
+}
+
+/// Find the last nonzero in scan order. Trellis-trimmed prefixes usually
+/// end on a nonzero already. Only use precomputed ranks for a full known
+/// scan, since different transform shapes can have the same area.
 #[inline]
-fn eob_and_cul<const N: usize>(cf: &[i32; N], scan: &[u32]) -> Option<(usize, u32)> {
-    let eob = scan.iter().rposition(|&rc| cf[rc as usize] != 0)?;
-    let cul = scan[..=eob]
+pub(crate) fn last_nonzero(cf: &[i32], scan: &[u32]) -> Option<usize> {
+    if scan.len() != cf.len() {
+        return scan.iter().rposition(|&rc| cf[rc as usize] != 0);
+    }
+    let ranks: &[u32] = match scan.len() {
+        16 if std::ptr::eq(scan, &SCAN_4X4[..]) => &const { scan_ranks(&SCAN_4X4) },
+        32 if std::ptr::eq(scan, &SCAN_4X8[..]) => &const { scan_ranks(&SCAN_4X8) },
+        32 if std::ptr::eq(scan, &SCAN_8X4[..]) => &const { scan_ranks(&SCAN_8X4) },
+        64 if std::ptr::eq(scan, &SCAN_8X8[..]) => &const { scan_ranks(&SCAN_8X8) },
+        64 if std::ptr::eq(scan, &SCAN_4X16[..]) => &const { scan_ranks(&SCAN_4X16) },
+        64 if std::ptr::eq(scan, &SCAN_16X4[..]) => &const { scan_ranks(&SCAN_16X4) },
+        128 if std::ptr::eq(scan, &SCAN_8X16[..]) => &const { scan_ranks(&SCAN_8X16) },
+        128 if std::ptr::eq(scan, &SCAN_16X8[..]) => &const { scan_ranks(&SCAN_16X8) },
+        256 if std::ptr::eq(scan, &SCAN_16X16[..]) => &const { scan_ranks(&SCAN_16X16) },
+        512 if std::ptr::eq(scan, &SCAN_16X32[..]) => &const { scan_ranks(&SCAN_16X32) },
+        512 if std::ptr::eq(scan, &SCAN_32X16[..]) => &const { scan_ranks(&SCAN_32X16) },
+        1024 if std::ptr::eq(scan, &SCAN_32X32[..]) => &const { scan_ranks(&SCAN_32X32) },
+        _ => return scan.iter().rposition(|&rc| cf[rc as usize] != 0),
+    };
+    // The high bit prioritizes any nonzero over all zero entries.
+    // Using a single unsigned maximum permits a vector reduction
+    // over contiguous coefficients instead of serial indirect loads.
+    const PRESENT: u32 = 1 << 31;
+    let end = cf
         .iter()
-        .map(|&rc| cf[rc as usize].unsigned_abs())
-        .sum();
+        .zip(ranks)
+        .map(|(&c, &r)| r | (u32::from(c != 0) << 31))
+        .fold(0, u32::max);
+    end.checked_sub(PRESENT).map(|rank| rank as usize)
+}
+
+#[test]
+fn last_nonzero_matches_scan_prefixes_and_other_orders() {
+    fn check<const N: usize>(scan: &[u32; N]) {
+        let mut cf = [0; N];
+        assert_eq!(eob_and_cul(&cf, scan), None);
+        let mut sum = 0;
+        for (i, &rc) in scan.iter().enumerate() {
+            cf[rc as usize] = if i % 2 == 0 { -7 } else { 9 };
+            sum += cf[rc as usize].unsigned_abs();
+            assert_eq!(eob_and_cul(&cf, scan), Some((i, sum)));
+            assert_eq!(last_nonzero(&cf, &scan[..i]), i.checked_sub(1));
+        }
+        // Leave a growing zero suffix and test every possible ending.
+        for i in (0..N).rev() {
+            cf[scan[i] as usize] = 0;
+            assert_eq!(last_nonzero(&cf, scan), i.checked_sub(1));
+            assert_eq!(last_nonzero(&cf, &scan[..=i]), i.checked_sub(1));
+        }
+        let mut other = *scan;
+        other.reverse();
+        cf[0] = i32::MIN;
+        assert_eq!(last_nonzero(&cf, &other), Some(N - 1));
+        assert_eq!(last_nonzero(&cf, scan), Some(0));
+    }
+    check(&SCAN_4X4);
+    check(&SCAN_4X8);
+    check(&SCAN_8X4);
+    check(&SCAN_8X8);
+    check(&SCAN_4X16);
+    check(&SCAN_16X4);
+    check(&SCAN_8X16);
+    check(&SCAN_16X8);
+    check(&SCAN_16X16);
+    check(&SCAN_16X32);
+    check(&SCAN_32X16);
+    check(&SCAN_32X32);
+}
+
+#[inline]
+fn eob_and_cul<const N: usize>(cf: &[i32; N], scan: &[u32; N]) -> Option<(usize, u32)> {
+    let eob = last_nonzero(cf, scan)?;
+    // Full scans are permutations. The tail after EOB contributes zero.
+    let cul = cf.iter().map(|c| c.unsigned_abs()).sum();
     Some((eob, cul))
 }
 

@@ -82,8 +82,8 @@ unsafe fn sse_u16_raw_reference(
 
 /// Tile-wide IntraBC exact-match index over FULL 8x8 luma windows.
 ///
-/// Every chroma-parity-grid position holds the polynomial hash of the whole
-/// 8x8 luma window starting there. A query anchors on the block's most
+/// Every chroma-parity-grid position can serve as the origin of a copy,
+/// including unaligned positions. A query anchors on the block's most
 /// textured 8x8 sub-block (see [`Self::anchor`]), so text and UI blocks whose
 /// top-left corner is plain background still land in a small, exact bucket.
 /// (The previous 4-corner 4x4-prefix fingerprint put every block with a flat
@@ -115,6 +115,9 @@ struct IbcResidPlan {
 enum IbcMatches {
     /// The spec default DV is a legal exact copy (searched first).
     Default(usize, usize),
+    /// Closest legal candidate was exact for this predictor. Other
+    /// predictors must search again because the remaining hits are untested.
+    Closest((i16, i16), usize, usize),
     /// Exact copies among the first 128 legal index candidates, in order.
     List(Vec<(u32, u32)>),
 }
@@ -187,6 +190,61 @@ impl LossyIbcIndex {
         ibc_mix(c)
     }
 
+    #[inline]
+    fn walk_windows(
+        luma: &[u16],
+        w: usize,
+        h: usize,
+        sub: (usize, usize),
+        mut visit: impl FnMut(u32, usize, usize),
+    ) {
+        let (step_x, step_y) = (1usize << sub.0, 1usize << sub.1);
+        let (nx, ny) = (w - 7, h - 7);
+        // Roll down each column first. This only needs the two source
+        // rows at the window edges, and skips horizontal work altogether
+        // for rows off the chroma grid. The polynomial is separable, so
+        // wrapping u32 operations give exactly the same result as hash8.
+        let p8 = IBC_HP.wrapping_pow(8);
+        let q8 = IBC_HQ.wrapping_pow(8);
+        let mut col = vec![0u32; w];
+        for row in luma.chunks_exact(w).take(8) {
+            for (c, &v) in col.iter_mut().zip(row) {
+                *c = c.wrapping_mul(IBC_HQ).wrapping_add(u32::from(v) + 1);
+            }
+        }
+        for y in 0..ny {
+            if y > 0 {
+                let old = &luma[(y - 1) * w..][..w];
+                let new = &luma[(y + 7) * w..][..w];
+                for ((c, &a), &b) in col.iter_mut().zip(old).zip(new) {
+                    *c = c
+                        .wrapping_mul(IBC_HQ)
+                        .wrapping_sub((u32::from(a) + 1).wrapping_mul(q8))
+                        .wrapping_add(u32::from(b) + 1);
+                }
+            }
+            if y % step_y != 0 {
+                continue;
+            }
+            let mut hash = 0u32;
+            for &c in &col[..8] {
+                hash = hash.wrapping_mul(IBC_HP).wrapping_add(c);
+            }
+            for x in 0..nx {
+                if x > 0 {
+                    hash = hash
+                        .wrapping_mul(IBC_HP)
+                        .wrapping_sub(col[x - 1].wrapping_mul(p8))
+                        .wrapping_add(col[x + 7]);
+                }
+                if x % step_x != 0 {
+                    continue;
+                }
+                visit(ibc_mix(hash), x, y);
+            }
+        }
+    }
+
     fn build(src: &[Vec<u16>; 3], w: usize, h: usize, sub: (usize, usize)) -> Self {
         const BUCKETS: usize = 1 << 16;
         let (step_x, step_y) = (1usize << sub.0, 1usize << sub.1);
@@ -198,63 +256,29 @@ impl LossyIbcIndex {
             };
         }
         let luma = &src[0];
-        let nx = w - 7;
-        // Row hashes of every horizontal 8-run, then a vertical roll over
-        // them; wrapping u32 arithmetic is a ring, so the rolled value equals
-        // `hash8` exactly.
-        let p7 = (0..7).fold(1u32, |a, _| a.wrapping_mul(IBC_HP));
-        let q7 = (0..7).fold(1u32, |a, _| a.wrapping_mul(IBC_HQ));
-        // Only eight horizontal rows feed the current vertical window. Keep
-        // them in a ring instead of retaining row hashes for the whole tile.
-        let mut rows = vec![0u32; 8 * nx];
-        let hash_row = |y: usize, out: &mut [u32]| {
-            let line = &luma[y * w..][..w];
-            let mut r = 0u32;
-            for &v in &line[..8] {
-                r = r.wrapping_mul(IBC_HP).wrapping_add(u32::from(v) + 1);
-            }
-            out[0] = r;
-            for x in 1..nx {
-                r = r
-                    .wrapping_sub((u32::from(line[x - 1]) + 1).wrapping_mul(p7))
-                    .wrapping_mul(IBC_HP)
-                    .wrapping_add(u32::from(line[x + 7]) + 1);
-                out[x] = r;
-            }
-        };
-        for y in 0..8 {
-            hash_row(y, &mut rows[y * nx..][..nx]);
-        }
-        let ny = h - 7;
-        let mut col = vec![0u32; nx];
-        for j in 0..8 {
-            for (c, &r) in col.iter_mut().zip(&rows[j * nx..][..nx]) {
-                *c = c.wrapping_mul(IBC_HQ).wrapping_add(r);
+        // Both the frame gate and the block search query only 8-aligned
+        // source anchors. Remember the low 20 bits of their hashes. Collisions
+        // retain extra origins for the full hash comparison in candidates().
+        const WORDS: usize = 1 << 14;
+        let mut wanted = vec![0u64; WORDS];
+        let slot = |hash: u32| ((hash >> 6) as usize & (WORDS - 1), 1u64 << (hash & 63));
+        for y in (0..=h - 8).step_by(8) {
+            for x in (0..=w - 8).step_by(8) {
+                let (word, bit) = slot(Self::hash8(luma, w, x, y));
+                wanted[word] |= bit;
             }
         }
-        let mut hashes = Vec::with_capacity((nx / step_x + 1) * (ny / step_y + 1));
-        for y in 0..ny {
-            if y > 0 {
-                let row = &mut rows[((y - 1) & 7) * nx..][..nx];
-                for (c, &old) in col.iter_mut().zip(row.iter()) {
-                    *c = c.wrapping_sub(old.wrapping_mul(q7)).wrapping_mul(IBC_HQ);
-                }
-                hash_row(y + 7, row);
-                for (c, &new) in col.iter_mut().zip(row.iter()) {
-                    *c = c.wrapping_add(new);
-                }
+        // Allow for off-grid copies without reserving the full dense index.
+        let windows = (w - 7).div_ceil(step_x) * (h - 7).div_ceil(step_y);
+        let mut hashes = Vec::with_capacity(windows / 8);
+        Self::walk_windows(luma, w, h, sub, |hash, x, y| {
+            let (word, bit) = slot(hash);
+            if wanted[word] & bit != 0 {
+                hashes.push((hash, ((y as u32) << 16) | x as u32));
+                offsets[(hash >> 16) as usize + 1] += 1;
             }
-            if y % step_y != 0 {
-                continue;
-            }
-            for x in (0..nx).step_by(step_x) {
-                let hh = ibc_mix(col[x]);
-                hashes.push((hh, ((y as u32) << 16) | x as u32));
-                offsets[(hh >> 16) as usize + 1] += 1;
-            }
-        }
-        drop(rows);
-        drop(col);
+        });
+        drop(wanted);
         for i in 1..offsets.len() {
             offsets[i] += offsets[i - 1];
         }
@@ -292,11 +316,9 @@ impl LossyIbcIndex {
         best
     }
 
-    /// Candidate origins whose anchored 8x8 window hashes like (px, py)'s,
-    /// in raster order, truncated at `max_y` — the caller's legality rule
-    /// rejects every origin below that row, and the bucket is sorted by
-    /// packed origin (y-major), so cutting there drops only candidates it
-    /// would have skipped.
+    /// Origins matching the anchored 8x8 hash, in raster order. The packed
+    /// origins are sorted by row, so clip both ends before scanning a
+    /// potentially large bucket of repeated patterns.
     #[allow(clippy::too_many_arguments)]
     fn candidates<'i>(
         &'i self,
@@ -305,15 +327,23 @@ impl LossyIbcIndex {
         px: usize,
         py: usize,
         size: usize,
-        max_y: usize,
+        rows: std::ops::RangeInclusive<usize>,
     ) -> impl Iterator<Item = (usize, usize)> + 'i {
+        debug_assert_eq!((px | py) & 7, 0);
         let (ox, oy) = Self::anchor(luma, w, px, py, size);
         let want = Self::hash8(luma, w, px + ox, py + oy);
         let b = (want >> 16) as usize;
         let (s, e) = (self.offsets[b] as usize, self.offsets[b + 1] as usize);
         let bucket = &self.entries[s..e];
-        let end = bucket.partition_point(|&(_, origin)| (origin >> 16) as usize <= max_y + oy);
-        bucket[..end]
+        let first = *rows.start() + oy;
+        let last = *rows.end() + oy;
+        let start = if first == 0 {
+            0
+        } else {
+            bucket.partition_point(|&(_, origin)| ((origin >> 16) as usize) < first)
+        };
+        let end = bucket.partition_point(|&(_, origin)| (origin >> 16) as usize <= last);
+        bucket[start..end]
             .iter()
             .filter(move |&&(hh, _)| hh == want)
             .filter_map(move |&(_, origin)| {
@@ -631,8 +661,8 @@ impl<'a> LossyTile<'a> {
         if !self.cfg.allow_intrabc {
             return None;
         }
+        let rows = crate::tile::intrabc_search_rows(px, py, size, self.cfg.w)?;
         let pred = self.intrabc_predictor(px, py, size, thr);
-        let sby = py / 64 * 64;
         // Legality (tile, odd-DV chroma taps, wavefront cone, DV range and
         // conformance) lives in `ibc_legal`; odd DVs (`ibc_odd_dv`) predict
         // the subsampled planes at the half sample with the BILINEAR filter
@@ -676,67 +706,65 @@ impl<'a> LossyTile<'a> {
         } else {
             Some((px, py - 64))
         };
-        // The match search is a pure function of the source and the block
-        // geometry (index, legality, exactness); only the DV choice below
-        // depends on the neighbor-derived predictor. Bottom-up pricing, the
-        // parent's SPLIT leg, the node decision and the emitter all re-ask
-        // for the same block, so memoize the verified match set.
+        let closest = |list: &[(u32, u32)]| {
+            list.iter()
+                .filter_map(|&(x, y)| make(x as usize, y as usize))
+                .min_by_key(|&(_, _, mv, pred)| {
+                    u32::from(mv.0.abs_diff(pred.0)) + u32::from(mv.1.abs_diff(pred.1))
+                })
+        };
+        // Only the choice of DV depends on the neighbor-derived predictor.
         let key = ((px as u64) << 34) | ((py as u64) << 8) | size as u64;
         let mut cache = self.memo.ibc_match_cache.borrow_mut();
-        let matches = match cache.entry(key) {
-            hashbrown::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-            hashbrown::hash_map::Entry::Vacant(entry) => {
-                let m = if let Some((rx, ry)) = default
+        let entry = cache.entry(key);
+        match &entry {
+            hashbrown::hash_map::Entry::Occupied(hit) => match hit.get() {
+                IbcMatches::Default(rx, ry) => return make(*rx, *ry),
+                IbcMatches::Closest(p, rx, ry) if *p == pred => return make(*rx, *ry),
+                IbcMatches::List(list) => return closest(list),
+                IbcMatches::Closest(..) => {}
+            },
+            hashbrown::hash_map::Entry::Vacant(_) => {
+                if let Some((rx, ry)) = default
                     && legal(rx, ry)
                     && exact(rx, ry)
                 {
-                    IbcMatches::Default(rx, ry)
-                } else {
-                    // Hash-index lookup on the block's anchored 8x8 window
-                    // (built once per tile); every hit is verified over the
-                    // complete block and all planes.
-                    let idx = self.ibc_index_ref()?;
-                    let mut list = Vec::new();
-                    let mut verified = 0usize;
-                    // `legal` rejects every origin whose block leaves the
-                    // current superblock row (`ry + size > sby + 64`), so the
-                    // index can stop the raster-ordered group there.
-                    let max_y = (sby + 64).saturating_sub(size);
-                    for (rx, ry) in idx.candidates(&self.cfg.src[0], self.cfg.w, px, py, size, max_y) {
-                        if (rx, ry) == (px, py) || !legal(rx, ry) {
-                            continue;
-                        }
-                        verified += 1;
-                        if exact(rx, ry) {
-                            list.push((rx as u32, ry as u32));
-                        }
-                        // Bound worst-case work on pathological repeat content.
-                        if verified >= 128 {
-                            break;
-                        }
-                    }
-                    IbcMatches::List(list)
-                };
-                entry.insert(m)
-            }
-        };
-        let list = match matches {
-            IbcMatches::Default(rx, ry) => return make(*rx, *ry),
-            IbcMatches::List(list) => list,
-        };
-        #[allow(clippy::type_complexity)]
-        let mut best: Option<(usize, usize, (i16, i16), (i16, i16))> = None;
-        let mut best_cost = u32::MAX;
-        for &(rx, ry) in list.iter() {
-            if let Some(found) = make(rx as usize, ry as usize) {
-                let cost = (i32::from(found.2.0) - i32::from(found.3.0)).unsigned_abs()
-                    + (i32::from(found.2.1) - i32::from(found.3.1)).unsigned_abs();
-                if cost < best_cost {
-                    best_cost = cost;
-                    best = Some(found);
+                    entry.insert(IbcMatches::Default(rx, ry));
+                    return make(rx, ry);
                 }
             }
         }
+
+        // Keep the first 128 legal hits in index order. If the first minimum
+        // is exact, no other hit can win, even if it too is an exact copy.
+        let idx = self.ibc_index_ref()?;
+        let mut hits = FixedList::<_, 128>::new((0u32, 0u32));
+        for (rx, ry) in idx.candidates(&self.cfg.src[0], self.cfg.w, px, py, size, rows) {
+            if (rx, ry) != (px, py) && legal(rx, ry) {
+                hits.push((rx as u32, ry as u32));
+                if hits.len() == 128 {
+                    break;
+                }
+            }
+        }
+        let first = closest(&hits);
+        if let Some((rx, ry, ..)) = first
+            && exact(rx, ry)
+        {
+            entry.insert(IbcMatches::Closest(pred, rx, ry));
+            return first;
+        }
+        // A hash hit can disagree elsewhere in the block or in chroma.
+        // Save every other exact hit, including those out of range for
+        // this predictor, so later predictors can use the same list.
+        let failed = first.map(|(x, y, ..)| (x as u32, y as u32));
+        let list: Vec<_> = hits
+            .iter()
+            .copied()
+            .filter(|&(x, y)| Some((x, y)) != failed && exact(x as usize, y as usize))
+            .collect();
+        let best = closest(&list);
+        entry.insert(IbcMatches::List(list));
         best
     }
 
@@ -792,8 +820,10 @@ impl<'a> LossyTile<'a> {
         let reach = (crate::tuning::get().ibc_wavefront_reach as usize).max(1);
         let (cr, cc) = (py / 64, px / 64);
         let c1 = (rx + ex - 1) / 64;
-        let (r0, r1) = (ry / 64, (ry + ey - 1) / 64);
-        if !(r0..=r1).all(|r| if r < cr { c1 <= cc + reach * (cr - r) } else { c1 < cc }) {
+        // The bottom row has the tightest wavefront limit. The tile
+        // checks above already require c1 < cc on the current row.
+        let r1 = (ry + ey - 1) / 64;
+        if r1 < cr && c1 > cc + reach * (cr - r1) {
             return false;
         }
         crate::tile::intrabc_dv_in_range(px, py, rx, ry)
@@ -951,7 +981,7 @@ impl<'a> LossyTile<'a> {
                         continue;
                     }
                     let (mut taken, mut scanned) = (0usize, 0usize);
-                    for (ax, ay) in idx.candidates(luma, self.cfg.w, sx0, sy0, 8, max_y) {
+                    for (ax, ay) in idx.candidates(luma, self.cfg.w, sx0, sy0, 8, 0..=max_y) {
                         scanned += 1;
                         if scanned > 64 || taken >= 4 {
                             break;
@@ -2406,7 +2436,7 @@ impl<'a> LossyTile<'a> {
         // Whole-block palette prediction (stride 64) for the quadrant pass.
         let pal_pred = palette.as_ref().map(|p| {
             let mut pred = vec![0i32; 4096];
-            palette_pred(&mut pred, 64, &p.colors, &p.packed_map, 64, 64);
+            p.predict(&mut pred);
             pred
         });
         let tx64 = ltx == Luma64Tx::Tx64;
@@ -2769,6 +2799,56 @@ mod ibc_index_tests {
 
     use super::ibc_chroma_pred;
 
+    #[test]
+    fn closest_copy_keeps_raster_ties_and_follows_the_current_predictor() {
+        use super::{Chroma, LossyTile, QmLevels};
+        const W: usize = 640;
+        const PX: usize = 576;
+        for mismatch in [false, true] {
+            let mut src = std::array::from_fn(|_| vec![0u16; W * 64]);
+            // Two exact luma matches equidistant from the default (256, 0).
+            for x in [224, 288, PX] {
+                for y in 0..8 {
+                    src[0][y * W + x..][..8].fill(20 + y as u16);
+                }
+            }
+            if mismatch {
+                src[2][7 * W + 224 + 7] = 1;
+            }
+            let index = std::sync::OnceLock::new();
+            let mut tile = LossyTile::new(Chroma::I444, 120, 8, W, 64, &src, QmLevels::FLAT)
+                .with_intrabc(true, Some(&index));
+            for target in [256, 256, 288, 224] {
+                let dx = (target - PX as i16) * 8;
+                tile.ctx.ibc_mv.fill(Some((0, dx)));
+                let (x, y, _, pred) = tile.find_intrabc(PX, 0, 8, false).unwrap();
+                assert_eq!(pred, (0, dx));
+                assert_eq!(
+                    (x, y),
+                    (if mismatch || target == 288 { 288 } else { 224 }, 0)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn copy_limit_counts_legal_hits_before_chroma_verification() {
+        use super::{Chroma, LossyTile, QmLevels};
+        const W: usize = 640;
+        let mut src = std::array::from_fn(|_| vec![0u16; W * 64]);
+        // Every luma window matches. Only the 129th legal origin matches U.
+        for y in 0..8 {
+            for x in [128, 576] {
+                src[1][y * W + x..][..8].fill(100);
+            }
+        }
+        let index = std::sync::OnceLock::new();
+        let tile = LossyTile::new(Chroma::I444, 120, 8, W, 64, &src, QmLevels::FLAT)
+            .with_intrabc(true, Some(&index));
+        assert!(tile.ibc_legal(576, 0, 8, 128, 0));
+        assert_eq!(tile.find_intrabc(576, 0, 8, false), None);
+    }
+
     /// The spec's two-pass 8-tap BILINEAR convolution (7.11.3.4) at the
     /// positions an odd luma DV produces (0 or 8 in 1/16 chroma samples).
     fn spec_bilinear(get: &dyn Fn(usize, usize) -> u32, kx: usize, ky: usize, fx: bool, fy: bool, bd: u32) -> u32 {
@@ -2842,21 +2922,60 @@ mod ibc_index_tests {
                 seed ^= seed << 13;
                 seed ^= seed >> 17;
                 seed ^= seed << 5;
-                (seed % 1024) as u16
+                (seed % 4096) as u16
             })
             .collect();
-        let src = [luma.clone(), vec![0; w * h], vec![0; w * h]];
         for sub in [(0, 0), (1, 1), (1, 0)] {
-            let idx = LossyIbcIndex::build(&src, w, h, sub);
             let mut n = 0;
-            for &(hash, origin) in &idx.entries {
-                let (x, y) = ((origin & 0xffff) as usize, (origin >> 16) as usize);
+            LossyIbcIndex::walk_windows(&luma, w, h, sub, |hash, x, y| {
                 assert_eq!(x % (1 << sub.0), 0);
                 assert_eq!(y % (1 << sub.1), 0);
                 assert_eq!(hash, LossyIbcIndex::hash8(&luma, w, x, y), "({x},{y})");
                 n += 1;
+            });
+            assert_eq!(
+                n,
+                (w - 7).div_ceil(1 << sub.0) * (h - 7).div_ceil(1 << sub.1)
+            );
+        }
+    }
+
+    #[test]
+    fn filtered_index_matches_exhaustive_lookup() {
+        let (w, h) = (71usize, 55usize);
+        let mut luma: Vec<u16> = (0..w * h)
+            .map(|i| ((i * 37 + i * i) % 4096) as u16)
+            .collect();
+        // Copy an aligned query to several non-aligned origins, including
+        // ones only available on the full-resolution grid.
+        for (x, y) in [(3, 5), (12, 6), (22, 7), (46, 36)] {
+            for j in 0..8 {
+                let start = (24 + j) * w + 32;
+                luma.copy_within(start..start + 8, (y + j) * w + x);
             }
-            assert_eq!(n, (w - 7).div_ceil(1 << sub.0) * (h - 7).div_ceil(1 << sub.1));
+        }
+        let src = [luma, vec![], vec![]];
+        let luma = &src[0];
+        for sub in [(0, 0), (1, 0), (1, 1)] {
+            let index = LossyIbcIndex::build(&src, w, h, sub);
+            for (px, py, size) in [(32, 24, 8), (56, 40, 8), (24, 16, 16), (0, 0, 32)] {
+                let (ox, oy) = LossyIbcIndex::anchor(luma, w, px, py, size);
+                let want = LossyIbcIndex::hash8(luma, w, px + ox, py + oy);
+                for rows in [0..=h, 6..=24, 25..=40] {
+                    let mut expected = Vec::new();
+                    for y in (oy..h - 7).step_by(1 << sub.1) {
+                        for x in (ox..w - 7).step_by(1 << sub.0) {
+                            if rows.contains(&(y - oy))
+                                && LossyIbcIndex::hash8(luma, w, x, y) == want
+                            {
+                                expected.push((x - ox, y - oy));
+                            }
+                        }
+                    }
+                    let found = index.candidates(luma, w, px, py, size, rows);
+                    assert_eq!(found.collect::<Vec<_>>(), expected);
+                }
+            }
         }
     }
 
@@ -2878,13 +2997,34 @@ mod ibc_index_tests {
         let src = [luma.clone(), vec![0; w * h], vec![0; w * h]];
         let idx = LossyIbcIndex::build(&src, w, h, (0, 0));
         assert_eq!(LossyIbcIndex::anchor(&luma, w, 72, 40, 16), (8, 8));
-        let hits: Vec<_> = idx.candidates(&luma, w, 72, 40, 16, h).collect();
+        let hits: Vec<_> = idx.candidates(&luma, w, 72, 40, 16, 0..=h).collect();
         assert!(hits.contains(&(8, 8)), "{hits:?}");
         assert!(hits.len() <= 2, "flat-free anchor must give a tiny bucket: {hits:?}");
     }
 
     #[test]
-    fn hash_bucket_preserves_raster_order_after_ring_wraps() {
+    fn clipping_origin_rows_accounts_for_vertical_anchor_offset() {
+        let (w, h) = (96, 96);
+        let mut luma = vec![0; w * h];
+        for y in (8..h).step_by(16) {
+            for x in (8..w).step_by(16) {
+                luma[y * w + x] = 255;
+            }
+        }
+        let src = [luma, vec![], vec![]];
+        let index = LossyIbcIndex::build(&src, w, h, (0, 0));
+        assert_eq!(LossyIbcIndex::anchor(&src[0], w, 0, 0, 16), (8, 8));
+        let candidates = |rows| index.candidates(&src[0], w, 0, 0, 16, rows);
+        for rows in [0..=0, 1..=15, 16..=48, 17..=79, 80..=80] {
+            let expected: Vec<_> = candidates(0..=h)
+                .filter(|(_, y)| rows.contains(y))
+                .collect();
+            assert_eq!(candidates(rows).collect::<Vec<_>>(), expected);
+        }
+    }
+
+    #[test]
+    fn hash_bucket_preserves_raster_order_on_flat_rows() {
         let (w, h) = (37usize, 29usize);
         let src = [vec![200u16; w * h], Vec::new(), Vec::new()];
         for sub in [(0, 0), (1, 0), (1, 1)] {
